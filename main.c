@@ -3,6 +3,11 @@
 #include <stdarg.h>
 #include <unistd.h>
 #include <sys/mman.h>
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/select.h>
+#include <sys/socket.h>
+
 
 #include <ps5/kernel.h>
 #include <sys/syscall.h>
@@ -13,6 +18,9 @@
 #include "paging.h"
 
 #include "break_hv_payload/break_hv.h"
+#ifdef BYEPERVISOR_1060_ARM
+int hv1060_run(void);
+#endif
 
 #define STATE_ARMED               0x4B484F4F4B454401ULL // 'KHOOKED.'
 #define COOKIE_VAL                0xCAFE133741414141ULL
@@ -25,6 +33,15 @@
 
 #define HV_LOADER_PA_REGULAR      0x062800000
 #define HV_LOADER_PA_PRO          0x8e0800000
+// Linux loader's 10.60 IDT offset is relative to kernel .text.
+#define FW_1060_RETAIL             0x10600006U
+#define FW_1060_IDT_OFFSET         0x3A1C300ULL
+#define FW_1060_TSS_OFFSET         0x3A1EFE0ULL
+#define FW_1060_TEXT_DATA_DISTANCE 0xCC0000ULL
+#define FW_1060_RESULT_PORT       9633
+
+
+
 
 uint64_t g_hv_base_pa;
 
@@ -149,6 +166,230 @@ static void uninstall_hook(int core_id, uint64_t cave)
   kwrite64(cave + CAVE_STATE_OFF, 0);
 }
 
+
+int send_1060_result(const char *result)
+{
+  struct sockaddr_in address = {
+    .sin_family = AF_INET,
+    .sin_port = htons(FW_1060_RESULT_PORT),
+    .sin_addr.s_addr = htonl(INADDR_ANY),
+  };
+  struct timeval deadline = { .tv_sec = 30 };
+  fd_set readers;
+  int listener = socket(AF_INET, SOCK_STREAM, 0);
+  if (listener < 0)
+    return -1;
+  int reuse = 1;
+  if (setsockopt(listener, SOL_SOCKET, SO_REUSEADDR,
+                 &reuse, sizeof(reuse)) != 0) {
+    close(listener);
+    return -1;
+  }
+  if (bind(listener, (struct sockaddr *)&address, sizeof(address)) != 0 ||
+      listen(listener, 1) != 0) {
+    close(listener);
+    return -1;
+  }
+  FD_ZERO(&readers);
+  FD_SET(listener, &readers);
+  if (select(listener + 1, &readers, NULL, NULL, &deadline) != 1) {
+    close(listener);
+    return -1;
+  }
+  int client = accept(listener, NULL, NULL);
+  close(listener);
+  if (client < 0)
+    return -1;
+  size_t length = strlen(result);
+  ssize_t sent = send(client, result, length, 0);
+  close(client);
+  return sent == (ssize_t)length ? 0 : -1;
+}
+#ifdef BYEPERVISOR_1060_RECOVER
+static int recover_1060_ists(void)
+{
+  const uint64_t cave = kdlsym(KERNEL_SYM_DATA_CAVE);
+  const uint64_t tss = kdlsym(KERNEL_SYM_COMMON_TSS);
+  const uint64_t db = kdlsym(KERNEL_SYM_IDT_ARRAY) + 16;
+  const uint64_t armed = 0x493950524f444152ULL;
+  uint64_t state = 0, gate[2] = {0}, saved_gate[2] = {0};
+  uint64_t old_ist[16] = {0}, saved_ist[16] = {0}, zero = 0;
+  int status = 0, installed = 0, restored = 0;
+  char message[160];
+
+  if (kernel_get_fw_version() != FW_1060_RETAIL || !cave || !tss ||
+      kernel_copyout(cave + 0x3000, &state, sizeof(state)) ||
+      kernel_copyout(db, gate, sizeof(gate)) ||
+      kernel_copyout(cave + 0x3008, saved_gate, sizeof(saved_gate)) ||
+      kernel_copyout(cave + 0x3018, saved_ist, sizeof(saved_ist)))
+    status = 1;
+  else if (state != armed)
+    status = 2;
+  else if (gate[0] != saved_gate[0] || gate[1] != saved_gate[1] ||
+           ((gate[0] >> 32) & 7) != 4)
+    status = 3;
+
+  for (int cpu = 0; status == 0 && cpu < 16; ++cpu) {
+    uint64_t slot = tss + (uint64_t)cpu * TSS_STRIDE + 0x4c;
+    uint64_t expected = cpu == 0 ? cave + 0x240 :
+                        cave + 0x1400 + (uint64_t)(cpu - 1) * 0x100 + 0x50;
+    if (kernel_copyout(slot, &old_ist[cpu], sizeof(uint64_t)) ||
+        saved_ist[cpu] != 0 ||
+        (old_ist[cpu] && old_ist[cpu] != expected &&
+         !(cpu == 0 && old_ist[cpu] == cave + 0x40)))
+      status = 4;
+    if (old_ist[cpu])
+      ++installed;
+  }
+  if (status == 0) {
+    for (int cpu = 0; cpu < 16; ++cpu) {
+      uint64_t slot = tss + (uint64_t)cpu * TSS_STRIDE + 0x4c;
+      if (kernel_copyin(&zero, slot, sizeof(zero)) != 0)
+        status = 5;
+    }
+    for (int cpu = 0; cpu < 16; ++cpu) {
+      uint64_t value = ~0ULL;
+      uint64_t slot = tss + (uint64_t)cpu * TSS_STRIDE + 0x4c;
+      if (kernel_copyout(slot, &value, sizeof(value)) != 0 || value)
+        status = 5;
+      else
+        ++restored;
+    }
+    if (status == 0 &&
+        (kernel_copyin(&zero, cave + 0x3000, sizeof(zero)) != 0 ||
+         kernel_copyout(cave + 0x3000, &state, sizeof(state)) != 0 || state))
+      status = 6;
+  }
+  snprintf(message, sizeof(message),
+           "BYEPERVISOR_1060_RECOVER status=%d before=%d restored=%d state=%016lx\n",
+           status, installed, restored, state);
+  printf("%s", message);
+  notifyf("10.60 cleanup status=%d restored=%d/16", status, restored);
+  send_1060_result(message);
+  return status == 0 ? 0 : -1;
+}
+#endif
+
+
+static int smoke_1060_data_read(int report_to_host)
+{
+  const uint64_t idt = KERNEL_ADDRESS_DATA_BASE +
+                       FW_1060_IDT_OFFSET - FW_1060_TEXT_DATA_DISTANCE;
+  uint32_t firmware = kernel_get_fw_version();
+  uint64_t gate = 0;
+  uint64_t proc0 = 0, vmspace = 0, pmap = 0, pml4 = 0, cr3 = 0, dmap = 0;
+  uint64_t db_gate[2] = {0}, rsp0[16] = {0}, db_stack[16] = {0};
+  uint64_t ist6 = 0, db_handler = 0, cave_state = 0;
+  int db_ist = 0, bad_cpu = -1;
+  int soc_id = 0, cpu_id = -1;
+  char result[360];
+  int status = 0;
+
+  if (firmware != FW_1060_RETAIL || !KERNEL_ADDRESS_DATA_BASE)
+    status = 1;
+  else if (kernel_copyout(idt, &gate, sizeof(gate)) != 0)
+    status = 2;
+  else if (((gate >> 40) & 0xff) != 0x8e)
+    status = 3;
+  if (firmware == FW_1060_RETAIL)
+    kernel_copyout(kdlsym(KERNEL_SYM_DATA_CAVE) + 0x3000,
+                   &cave_state, sizeof(cave_state));
+  if (status == 0) {
+    proc0 = kernel_get_proc(0);
+    if (!proc0 ||
+        kernel_copyout(proc0 + KERNEL_OFFSET_PROC_P_VMSPACE, &vmspace,
+                       sizeof(vmspace)) != 0 ||
+        !vmspace ||
+        kernel_copyout(vmspace + 0x1d8, &pmap, sizeof(pmap)) != 0 ||
+        !pmap ||
+        kernel_copyout(pmap + 0x20, &pml4, sizeof(pml4)) != 0 ||
+        kernel_copyout(pmap + 0x28, &cr3, sizeof(cr3)) != 0 ||
+        !pml4 || !cr3 || (cr3 & 0xfff) || cr3 >= 0x1000000000ULL ||
+        (pml4 >> 48) != 0xffff || ((pml4 - cr3) & 0x3fff)) {
+      status = 4;
+    } else {
+      dmap = pml4 - cr3;
+    }
+  }
+  if (status == 0) {
+    kdset_dmap_1060(dmap);
+    if (kdldmap(cr3) != pml4 ||
+        kdlsym(KERNEL_SYM_IDT_ARRAY) != idt ||
+        kdlsym(KERNEL_SYM_HV_MP_STARTUP_CALL) !=
+            KERNEL_ADDRESS_DATA_BASE + 0xC12FD0 - FW_1060_TEXT_DATA_DISTANCE)
+      status = 5;
+  }
+  if (status == 0) {
+    const uint64_t tss = kdlsym(KERNEL_SYM_COMMON_TSS);
+    const uint64_t db = idt + 16;
+    if (tss != KERNEL_ADDRESS_DATA_BASE + FW_1060_TSS_OFFSET -
+                   FW_1060_TEXT_DATA_DISTANCE ||
+        kernel_copyout(db, db_gate, sizeof(db_gate)) != 0)
+      status = 6;
+    else {
+      db_ist = (db_gate[0] >> 32) & 7;
+      db_handler = (db_gate[0] & 0xffff) |
+                   (((db_gate[0] >> 48) & 0xffff) << 16) |
+                   ((db_gate[1] & 0xffffffff) << 32);
+      if (!(db_gate[0] & (1ULL << 47)) || db_ist < 1 ||
+          db_handler < ktext(0) || db_handler >= KERNEL_ADDRESS_DATA_BASE ||
+          db_gate[1] != (kgadget(KERNEL_GADGET_PIVOT_ADD_RSP28_RET) >> 32))
+        status = 6;
+    }
+    for (int cpu = 0; status == 0 && cpu < 16; ++cpu) {
+      const uint64_t slot = tss + (uint64_t)cpu * TSS_STRIDE;
+      if (kernel_copyout(slot + 4, &rsp0[cpu], sizeof(uint64_t)) != 0 ||
+          kernel_copyout(slot + 0x24 + (db_ist - 1) * 8,
+                         &db_stack[cpu], sizeof(uint64_t)) != 0 ||
+          kernel_copyout(slot + 0x4c, &ist6, sizeof(ist6)) != 0 ||
+          (rsp0[cpu] >> 47) != 0x1ffff || !db_stack[cpu] || ist6) {
+        bad_cpu = cpu;
+        status = 7;
+        break;
+      }
+      for (int earlier = 0; earlier < cpu; ++earlier) {
+        if (rsp0[cpu] == rsp0[earlier] ||
+            db_stack[cpu] == db_stack[earlier]) {
+          bad_cpu = cpu;
+          status = 7;
+          break;
+        }
+      }
+    }
+  }
+  if (status == 0) {
+    soc_id = sceKernelGetMainSocId();
+    cpu_id = get_cpu_core();
+    if (soc_id != 0x840f80)
+      status = 8;
+  }
+
+  snprintf(result, sizeof(result),
+           "BYEPERVISOR_1060_READ status=%d fw=%08x data=%016lx idt=%016lx gate=%016lx pmap=%016lx cr3=%016lx dmap=%016lx db=%016lx ist=%d ist6=%016lx badcpu=%d soc=%08x cpu=%d state=%016lx\n",
+           status, firmware, KERNEL_ADDRESS_DATA_BASE, idt, gate, pmap, cr3,
+           dmap, db_handler, db_ist, ist6, bad_cpu, soc_id, cpu_id, cave_state);
+  printf("%s", result);
+  if (status == 0)
+    notifyf(report_to_host ? "Byepervisor Reborn 10.60 read-only preflight\nIDT[0]: 0x%016lx" :
+                             "Byepervisor Reborn 10.60 preflight passed\nIDT[0]: 0x%016lx", gate);
+  if (report_to_host && send_1060_result(result) != 0)
+    return -1;
+  return status == 0 ? 0 : -1;
+}
+#ifdef BYEPERVISOR_1060_ARM
+static int run_1060_carrier(void)
+{
+  int result = hv1060_run();
+  char message[80];
+  snprintf(message, sizeof(message), "BYEPERVISOR_1060_ARM result=%d\n", result);
+  printf("%s", message);
+  if (send_1060_result(message) != 0)
+    printf("10.60 result listener was not collected\n");
+  return result;
+}
+#endif
+
+
 int main(void)
 {
   uint64_t test_val;
@@ -174,10 +415,29 @@ int main(void)
   // Do a quick firmware version detect, if we don't have offsets for it, goodbye!
   fw = kernel_get_fw_version();
   printf("[+] Detected firmware: %x.%x\n", (fw & 0xFF000000) >> 0x18, (fw & 0x00FF0000) >> 0x10);
+  if ((fw & 0xffff0000) == 0x10600000) {
+#ifdef BYEPERVISOR_1060_RECOVER
+    return recover_1060_ists();
+#else
+#ifdef BYEPERVISOR_1060_ARM
+    uint64_t armed_state;
+    if (kernel_copyout(kdlsym(KERNEL_SYM_DATA_CAVE) + 0x3000,
+                       &armed_state, sizeof(armed_state)) == 0 &&
+        armed_state == 0x493950524f444152ULL)
+      return run_1060_carrier();
+    int status = smoke_1060_data_read(0);
+    return status ? status : run_1060_carrier();
+#else
+    return smoke_1060_data_read(1);
+#endif
+#endif
+  }
+
 
   if (kdlsym(KERNEL_SYM_HV_MP_STARTUP_CALL) == 0) {
     printf("[!] Undetected firmware, exiting!\n");
     notifyf("[ERROR] Byepervisor Reborn\nFirmware is not supported :(\n");
+    return -1;
   }
 
   // The hypervisor loader's base physical address changes depending on if its a regular or a pro unit

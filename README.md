@@ -12,6 +12,49 @@ Currently only the following firmwares are fully supported:
 - 13.20
 - 13.00 (untested)
 
+Retail 10.60 (`0x10600006`, regular model only) defaults to a **read-only
+preflight**. It verifies the IDT, proc 0 pmap/CR3/direct map, the #DB gate,
+all 16 TSS layouts, and SOC ID without arming a hook. It reports the
+result on TCP port 9633 for 30 seconds. Build with
+`make PS5_PAYLOAD_SDK=/path/to/sdk`, launch the ELF using Payload Manager,
+then connect to the PS5 on port 9633. A live regular 10.60 console
+returned `status=0` for this preflight. A separate privileged-affinity
+probe confirmed that CPU 15 maps to TSS slot zero after setting the
+payload's system authid.
+
+The **opt-in** 10.60 carrier has been compiled and armed on a regular
+retail console. An earlier live rest/resume reported
+`BYEPERVISOR_1060_ARM result=0`, and a separate preflight confirmed the
+original #DB gate and all 16 IST6 slots were restored. The AP updates VMCBs
+on every AP, as in that run. This does **not** establish kernel-text access.
+
+Build the carrier with
+`make -B PS5_PAYLOAD_SDK=/path/to/sdk CFLAGS='-Wall -Werror -Wno-unused-function -g -I./include -DBYEPERVISOR_1060_ARM'`.
+Unlike the default ELF, this build changes kernel page tables, #DB handling,
+and all 16 IST6 slots; a failure can hang or shut down the console. Connect
+to TCP port 9633 immediately after launch for `BYEPERVISOR_1060_ARMED`
+**before** entering rest mode. After waking, collect
+`BYEPERVISOR_1060_ARM result=0`; zero means the AP verified 16/16 VMCBs
+and all 16 IST6 slots were restored. The payload must survive rest mode or
+be relaunched for post-resume cleanup; Payload Manager persistence has not
+been verified. Do not use this on a console you cannot cold-reboot.
+10.60 Pro is refused; no kernel patches are installed.
+
+If the gate is already back to its saved original value but the persisted
+state remains `ARMED`, a guarded cleanup is available:
+`make -B PS5_PAYLOAD_SDK=/path/to/sdk CFLAGS='-Wall -Werror -Wno-unused-function -g -I./include -DBYEPERVISOR_1060_RECOVER'`.
+It refuses to write if the saved gate, state, or IST6 slots differ from
+the expected arm layout. It restores all 16 slots with readback before
+clearing the persisted state; collect `BYEPERVISOR_1060_RECOVER status=0`
+on port 9633. This cleanup was exercised on the live console after a
+prematurely restored #DB gate, with `restored=16` and `state=0`.
+
+The 10.60 AP VMCB scan and carrier layout adapt GPL-3.0 code from
+[ps5-linux-loader](https://github.com/ps5-linux/ps5-linux-loader/tree/main),
+specifically `shellcode_break_hv/break_hv.c`,
+`source/hv_defeat_1160.c`, and the `off_1060` offset table. The Linux-only
+#GP/#SX/FACS takeover is not included.
+
 However this bug should technically be exploitable as low as 6.xx. With modifications, it could work on 14.00 as well, but this is not provided here, especially since there is no public 14.00 kernel exploit anyways.
 
 ## Important Notes
@@ -19,9 +62,9 @@ However this bug should technically be exploitable as low as 6.xx. With modifica
   - Set Supply Power to USB Ports to "Always"
 - This payload is designed to run through the [elfldr](https://github.com/ps5-payload-dev/elfldr)
   - This is somewhat important because the payload expects to continue running on resume from rest mode, and it relies on elfldr for this
-- Post-resume, this payload should leave the system in a state where the kernel can be dumped and patched
-  - XOM/xotext is disabled, write is enabled
-  - Upon resume, it will print the first 8 bytes of the kernel .text in a notification to demonstrate XOM defeat
+- On supported 13.xx firmware, post-resume kernel text should be dumpable and
+  patchable after XOM/xotext is disabled. This has **not** been established
+  for 10.60; the 10.60 carrier does not modify kernel-text page tables.
 - This does not ship with any patches (HEN or otherwise)
   - Consider this a bring your own patches scenario, we didn't feel like doing this.
 - This payload needs to be aware of whether or not the console is a pro or a non-pro unit
