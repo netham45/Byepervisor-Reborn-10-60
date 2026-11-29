@@ -78,6 +78,13 @@ However this bug should technically be exploitable as low as 6.xx. With modifica
 ## Build notes
 This exploit payload is built using the [PS5-Payload-Dev SDK](https://github.com/ps5-payload-dev/sdk). Note also that the build for `break_hv_payload/` is slightly special, as it gets compiled to a flat binary of minimal size. The entirety of code in `break_hv_payload/` runs in supervisor/kernel mode.
 
+GitHub Actions builds the ELF on pushes, pull requests, and manual runs.
+Download `byepervisor_reborn.elf` from the `byepervisor-reborn` workflow
+artifact. Each successful build on `main` also creates a GitHub prerelease
+(`build-<run number>`) with the ELF attached; pushing a tag creates a release
+for that tag. Pull requests do not publish releases. CI rebuilds the embedded
+`break_hv_payload` binary from source and uses PS5 Payload SDK v0.50.
+
 ## Adding firmware support
 To add support for a different firmware, the main thing that needs to be added is the header file in `include/offsets/`. This includes all the kernel offsets that are needed.
 

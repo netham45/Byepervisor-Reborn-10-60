@@ -1,3 +1,4 @@
+#define BYEPERVISOR_1060_ARM 1
 #include <stdio.h>
 #include <string.h>
 #include <stdarg.h>
