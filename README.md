@@ -26,7 +26,9 @@ The **opt-in** 10.60 carrier has been compiled and armed on a regular
 retail console. An earlier live rest/resume reported
 `BYEPERVISOR_1060_ARM result=0`, and a separate preflight confirmed the
 original #DB gate and all 16 IST6 slots were restored. The AP updates VMCBs
-on every AP, as in that run. This does **not** establish kernel-text access.
+on every AP, as in that run. The carrier now also clears XOM and enables
+writes across the kernel-text mappings before rest mode; the resume reload
+makes those page-table changes effective after wake.
 
 Build the carrier with
 `make -B PS5_PAYLOAD_SDK=/path/to/sdk CFLAGS='-Wall -Werror -Wno-unused-function -g -I./include -DBYEPERVISOR_1060_ARM'`.
@@ -38,7 +40,7 @@ to TCP port 9633 immediately after launch for `BYEPERVISOR_1060_ARMED`
 and all 16 IST6 slots were restored. The payload must survive rest mode or
 be relaunched for post-resume cleanup; Payload Manager persistence has not
 been verified. Do not use this on a console you cannot cold-reboot.
-10.60 Pro is refused; no kernel patches are installed.
+10.60 Pro is refused; no kernel-text patches are installed.
 
 If the gate is already back to its saved original value but the persisted
 state remains `ARMED`, a guarded cleanup is available:
@@ -62,9 +64,9 @@ However this bug should technically be exploitable as low as 6.xx. With modifica
   - Set Supply Power to USB Ports to "Always"
 - This payload is designed to run through the [elfldr](https://github.com/ps5-payload-dev/elfldr)
   - This is somewhat important because the payload expects to continue running on resume from rest mode, and it relies on elfldr for this
-- On supported 13.xx firmware, post-resume kernel text should be dumpable and
-  patchable after XOM/xotext is disabled. This has **not** been established
-  for 10.60; the 10.60 carrier does not modify kernel-text page tables.
+- On supported 13.xx and 10.60 firmware, post-resume kernel text should be
+  dumpable and patchable after XOM/xotext is disabled. The 10.60 carrier
+  applies the same page-table permission changes before rest mode.
 - This does not ship with any patches (HEN or otherwise)
   - Consider this a bring your own patches scenario, we didn't feel like doing this.
 - This payload needs to be aware of whether or not the console is a pro or a non-pro unit

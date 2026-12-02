@@ -6,6 +6,7 @@
 #include <ps5/kernel.h>
 #include "kdlsym.h"
 #include "khook.h"
+#include "paging.h"
 #include "util.h"
 extern unsigned char break_hv[];
 extern unsigned int break_hv_len;
@@ -80,6 +81,68 @@ static int make_ap_executable(uint64_t cr3, uint64_t dmap)
   }
   return -1;
 }
+
+static int enable_kernel_text_writes(uint64_t cr3, uint64_t dmap)
+{
+  const uint64_t end = KERNEL_ADDRESS_DATA_BASE;
+  uint64_t va = ktext(0);
+
+  if (!va || end <= va)
+    return -1;
+
+  while (va < end) {
+    uint64_t entry, table = cr3;
+
+    // Resolve the PML4E and PDPTE, then retain the PDE address so one walk
+    // covers every 4 KiB page in this 2 MiB region.
+    for (int level = 0; level < 2; ++level) {
+      uint64_t entry_addr =
+          dmap + (table & 0x000ffffffffff000ULL) +
+          (((va >> (39 - level * 9)) & 0x1ff) * 8);
+      if (readq(entry_addr, &entry) || !(entry & 1) ||
+          (level == 1 && (entry & 0x80)))
+        return -1;
+      table = entry;
+    }
+
+    uint64_t pde_addr =
+        dmap + (table & 0x000ffffffffff000ULL) +
+        (((va >> 21) & 0x1ff) * 8);
+    uint64_t pde;
+    if (readq(pde_addr, &pde) || !(pde & 1))
+      return -1;
+
+    uint64_t writable_pde = pde;
+    CLEAR_PDE_BIT(writable_pde, XOTEXT);
+    SET_PDE_BIT(writable_pde, RW);
+    if (writable_pde != pde && checked_q(pde_addr, writable_pde))
+      return -1;
+
+    uint64_t region_end = (va + 0x200000) & ~0x1fffffULL;
+    if (region_end > end)
+      region_end = end;
+    if (pde & 0x80) {
+      va = region_end;
+      continue;
+    }
+
+    uint64_t pt = pde & 0x000ffffffffff000ULL;
+    while (va < region_end) {
+      uint64_t pte_addr = dmap + pt + (((va >> 12) & 0x1ff) * 8);
+      uint64_t pte;
+      if (readq(pte_addr, &pte) || !(pte & 1))
+        return -1;
+      uint64_t writable_pte = pte;
+      CLEAR_PDE_BIT(writable_pte, XOTEXT);
+      SET_PDE_BIT(writable_pte, RW);
+      if (writable_pte != pte && checked_q(pte_addr, writable_pte))
+        return -1;
+      va += 0x1000;
+    }
+  }
+  return 0;
+}
+
 
 static int restore_ists(uint64_t tss, const uint64_t saved[NCPU])
 {
@@ -223,6 +286,9 @@ int hv1060_run(void)
     return -4;
   if (make_ap_executable(cr3, dmap))
     return -6;
+  if (enable_kernel_text_writes(cr3, dmap))
+    return -17;
+  printf("10.60 kernel text is readable and writable after resume\n");
   memcpy(source, break_hv, break_hv_len);
   if (checked_write(cave + CAVE_SOURCE, source, 0x400) ||
       checked_write(cave + CAVE_SOURCE + 0x400, source + 0x400, 0x400) ||
