@@ -29,6 +29,7 @@ PAYLOAD_DIR := break_hv_payload
 PAYLOAD_HDR := $(PAYLOAD_DIR)/break_hv.h
 
 CFLAGS := -Wall -Werror -Wno-unused-function -g -I./include
+LDLIBS += -lSceSystemService
 
 all: $(ELF)
 
@@ -36,7 +37,7 @@ $(PAYLOAD_HDR): $(PAYLOAD_DIR)/break_hv.c $(PAYLOAD_DIR)/entry.S $(PAYLOAD_DIR)/
 	sh $(PAYLOAD_DIR)/build.sh
 
 $(ELF): $(PAYLOAD_HDR) main.c kdlsym.c khook.c paging.c util.c hv_1060.c
-	$(CC) $(CFLAGS) -o $@ $(filter %.c,$^)
+	$(CC) $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
 
 clean:
 	rm -f $(ELF)
