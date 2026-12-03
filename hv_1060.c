@@ -21,7 +21,9 @@ int sceRegMgrSetBin(long key, const void *value, int size);
 
 #define SYSTEM_UPDATE_NEXT_CHECK 0x02800700L
 #define SCE_RTC_TICKS_PER_SECOND 1000000ULL
-#define AUTO_WAKE_DELAY_SECONDS 20ULL
+#define AUTO_WAKE_FIRST_DELAY_SECONDS 20ULL
+#define AUTO_WAKE_LAST_DELAY_SECONDS 120ULL
+#define AUTO_WAKE_STEP_SECONDS 10ULL
 
 #define NCPU 16
 #define AP_PA 0x3ffff000ULL
@@ -484,19 +486,41 @@ int hv1060_run(void)
     return -16;
   }
   {
-    uint64_t wake_tick = 0;
-    int timer_rc = arm_vsh_auto_update_wake(AUTO_WAKE_DELAY_SECONDS, &wake_tick);
+    uint64_t last_wake_tick = 0;
+    int timers_armed = 0;
+    int first_timer_rc = 0;
+
+    for (uint64_t delay = AUTO_WAKE_FIRST_DELAY_SECONDS;
+         delay <= AUTO_WAKE_LAST_DELAY_SECONDS;
+         delay += AUTO_WAKE_STEP_SECONDS) {
+      uint64_t wake_tick = 0;
+      int timer_rc = arm_vsh_auto_update_wake(delay, &wake_tick);
+
+      printf("10.60 auto-wake: delay=%lus rc=0x%x wake_tick=%016lx\n",
+             (unsigned long)delay, timer_rc, wake_tick);
+
+      if (timer_rc == 0) {
+        ++timers_armed;
+        last_wake_tick = wake_tick;
+      } else if (first_timer_rc == 0) {
+        first_timer_rc = timer_rc;
+      }
+    }
 
     snprintf(arm_report, sizeof(arm_report),
-             "BYEPERVISOR_1060_ARMED gate=%016lx ist6=%016lx state=%016lx autowake=%d timer_rc=%d wake_tick=%016lx\n",
-             armed_gate, armed_ist, state, timer_rc == 0, timer_rc, wake_tick);
+             "BYEPERVISOR_1060_ARMED gate=%016lx ist6=%016lx state=%016lx autowake=%d timers_armed=%d timer_rc=%d wake_tick=%016lx\n",
+             armed_gate, armed_ist, state, timers_armed > 0, timers_armed,
+             first_timer_rc, last_wake_tick);
     printf("%s", arm_report);
     send_arm_report_async(arm_report);
-    if (timer_rc != 0)
-      notifyf("10.60 wake timer arm failed (0x%x); manual wake may be required", timer_rc);
+    if (timers_armed == 0)
+      notifyf("10.60 wake timer arms failed (0x%x); manual wake may be required",
+              first_timer_rc);
     else
-      notifyf("Byepervisor 10.60 hook armed; wake timer +%lus; rest in 3 seconds",
-              (unsigned long)AUTO_WAKE_DELAY_SECONDS);
+      notifyf("Byepervisor 10.60 hook armed; %d wake timers +%lu..+%lus; rest in 3 seconds",
+              timers_armed,
+              (unsigned long)AUTO_WAKE_FIRST_DELAY_SECONDS,
+              (unsigned long)AUTO_WAKE_LAST_DELAY_SECONDS);
   }
   sleep(3);
   r = sceSystemStateMgrEnterStandby();
