@@ -37,10 +37,25 @@ and all 16 IST6 slots; a failure can hang or shut down the console. Connect
 to TCP port 9633 immediately after launch for `BYEPERVISOR_1060_ARMED`
 **before** entering rest mode. After waking, collect
 `BYEPERVISOR_1060_ARM result=0`; zero means the AP verified 16/16 VMCBs
-and all 16 IST6 slots were restored. The payload must survive rest mode or
-be relaunched for post-resume cleanup; Payload Manager persistence has not
-been verified. Do not use this on a console you cannot cold-reboot.
-10.60 Pro is refused; no kernel-text patches are installed.
+and all 16 IST6 slots were restored. The payload now requests rest mode automatically three seconds after the
+10.60 carrier reports that the hook is armed. The arm report is sent from
+a detached helper so the 30-second TCP listener no longer blocks the rest
+transition.
+
+Experimental self-wake is also available by adding
+`-DBYEPERVISOR_1060_AUTO_WAKE` to the carrier CFLAGS. It watches
+`SceSystemStateMgrInfo` for `SUSPEND_ON_GOING (300)` followed by
+`MAIN_ON_STANDBY (500)`, then immediately calls
+`sceSystemStateMgrWakeUp(1)`. This is intentionally opt-in: static review
+of the 10.60 kernel dump found no RTC/alarm ioctl that can be armed before
+S3, so this wake path still needs live-hardware validation. If it does not
+wake the console, wake it manually; the carrier remains armed and continues
+the normal resume verification path.
+
+The payload must survive rest mode or be relaunched for post-resume cleanup;
+Payload Manager persistence has not been verified. Do not use this on a
+console you cannot cold-reboot. 10.60 Pro is refused; no kernel-text patches
+are installed.
 
 If the gate is already back to its saved original value but the persisted
 state remains `ARMED`, a guarded cleanup is available:
