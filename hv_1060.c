@@ -459,9 +459,15 @@ int hv1060_run(void)
     }
     return -16;
   }
+#ifdef BYEPERVISOR_1060_AUTO_WAKE
   snprintf(arm_report, sizeof(arm_report),
-           "BYEPERVISOR_1060_ARMED gate=%016lx ist6=%016lx state=%016lx\n",
+           "BYEPERVISOR_1060_ARMED gate=%016lx ist6=%016lx state=%016lx autowake=1\n",
            armed_gate, armed_ist, state);
+#else
+  snprintf(arm_report, sizeof(arm_report),
+           "BYEPERVISOR_1060_ARMED gate=%016lx ist6=%016lx state=%016lx autowake=0\n",
+           armed_gate, armed_ist, state);
+#endif
   printf("%s", arm_report);
   send_arm_report_async(arm_report);
 #ifdef BYEPERVISOR_1060_AUTO_WAKE
