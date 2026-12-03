@@ -42,15 +42,20 @@ and all 16 IST6 slots were restored. The payload now requests rest mode automati
 a detached helper so the 30-second TCP listener no longer blocks the rest
 transition.
 
-Experimental self-wake is also available by adding
-`-DBYEPERVISOR_1060_AUTO_WAKE` to the carrier CFLAGS. It watches
-`SceSystemStateMgrInfo` for `SUSPEND_ON_GOING (300)` followed by
-`MAIN_ON_STANDBY (500)`, then immediately calls
-`sceSystemStateMgrWakeUp(1)`. This is intentionally opt-in: static review
-of the 10.60 kernel dump found no RTC/alarm ioctl that can be armed before
-S3, so this wake path still needs live-hardware validation. If it does not
-wake the console, wake it manually; the carrier remains armed and continues
-the normal resume verification path.
+The 10.60 carrier now tests a pre-S3 timed-wake path instead of trying
+to execute wake code after the CPU has already entered standby. Before
+requesting rest, it reads and saves the 8-byte
+`SYSTEM_UPDATE_next_check` registry value (`0x02800700`), temporarily
+sets it to `sceRtcGetCurrentTick() + 20 seconds`, calls
+`sceSystemStateMgrStartVshAutoUpdateTimer()`, and immediately restores
+and verifies the original registry value. The arm report includes
+`autowake=1 timer_rc=0 wake_tick=...` when all of those pre-S3 steps
+succeed. This is still a hardware-validation path: `timer_rc=0` proves
+the VSH timer API accepted the schedule and the registry was restored, but
+the live console test determines whether that API snapshots
+`SYSTEM_UPDATE_next_check` into the always-on EAP/SYSPM wake scheduler.
+If it does not wake, wake manually and the normal resume verification path
+continues.
 
 The payload must survive rest mode or be relaunched for post-resume cleanup;
 Payload Manager persistence has not been verified. Do not use this on a
