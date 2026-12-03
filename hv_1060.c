@@ -39,7 +39,7 @@ int sceRegMgrSetBin(long key, const void *value, int size);
 #define CHAIN_MARK 0x434841494e2d3031ULL
 #define TSS_SLOT(base, cpu) ((base) + (uint64_t)(cpu) * 0x68 + 0x4c)
 
-static char g_arm_report[120];
+static char g_arm_report[256];
 
 static void *send_arm_report_thread(void *unused)
 {
@@ -357,7 +357,7 @@ int hv1060_run(void)
   kh_chain_t chain;
   uint8_t chain_buf[0x800], source[0x800] = {0};
   uint64_t armed_gate, armed_ist, expected_gate, pivot;
-  char arm_report[120];
+  char arm_report[256];
   int db_ist, r, rollback_error;
 
   if (kernel_get_fw_version() != 0x10600006 ||
