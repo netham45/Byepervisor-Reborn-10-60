@@ -2,6 +2,8 @@
 // ps5-linux-loader/source/hv_defeat_1160.c (GPL-3.0); no Linux takeover hooks.
 #include <stdio.h>
 #include <string.h>
+#include <stdint.h>
+#include <pthread.h>
 #include <unistd.h>
 #include <ps5/kernel.h>
 #include "kdlsym.h"
@@ -11,6 +13,24 @@
 extern unsigned char break_hv[];
 extern unsigned int break_hv_len;
 extern int send_1060_result(const char *result);
+int sceSystemStateMgrEnterStandby(void);
+int sceSystemStateMgrWakeUp(uint16_t trigger);
+
+typedef intptr_t system_state_event_flag_t;
+int sceKernelOpenEventFlag(system_state_event_flag_t *ef, const char *name);
+int sceKernelPollEventFlag(system_state_event_flag_t ef,
+                           unsigned long long bit_pattern,
+                           unsigned int wait_mode,
+                           unsigned long long *result_pattern);
+int sceKernelCloseEventFlag(system_state_event_flag_t ef);
+
+#define SYSTEM_STATE_SUSPEND_ON_GOING 300
+#define SYSTEM_STATE_MAIN_ON_STANDBY 500
+#define SYSTEM_STATE_WAITMODE_OR 2u
+#define SYSTEM_STATE_ALL_BITS 0xffffffffffffffffULL
+#define SYSTEM_STATE_EBUSY 0x80020010u
+#define SYSTEM_STATE_WAKE_MISC 1u
+
 #define NCPU 16
 #define AP_PA 0x3ffff000ULL
 #define CAVE_ORACLE 0x440ULL
@@ -26,6 +46,83 @@ extern int send_1060_result(const char *result);
 #define MARK_DONE 0x444f4e452d415031ULL
 #define CHAIN_MARK 0x434841494e2d3031ULL
 #define TSS_SLOT(base, cpu) ((base) + (uint64_t)(cpu) * 0x68 + 0x4c)
+
+static char g_arm_report[120];
+
+static void *send_arm_report_thread(void *unused)
+{
+  (void)unused;
+  if (send_1060_result(g_arm_report) != 0)
+    printf("10.60 arm result listener was not collected before suspend\n");
+  return NULL;
+}
+
+static void send_arm_report_async(const char *report)
+{
+  pthread_t thread;
+
+  snprintf(g_arm_report, sizeof(g_arm_report), "%s", report);
+  if (pthread_create(&thread, NULL, send_arm_report_thread, NULL) == 0)
+    pthread_detach(thread);
+  else
+    printf("10.60 could not start async arm-report thread\n");
+}
+
+#ifdef BYEPERVISOR_1060_AUTO_WAKE
+static void *auto_wake_thread(void *unused)
+{
+  system_state_event_flag_t event_flag = -1;
+  int saw_suspend = 0;
+  int rc;
+
+  (void)unused;
+  rc = sceKernelOpenEventFlag(&event_flag, "SceSystemStateMgrInfo");
+  if (rc < 0) {
+    printf("10.60 auto-wake: open SceSystemStateMgrInfo failed: 0x%x\n", rc);
+    return NULL;
+  }
+
+  for (;;) {
+    unsigned long long value = 0;
+    rc = sceKernelPollEventFlag(event_flag, SYSTEM_STATE_ALL_BITS,
+                                SYSTEM_STATE_WAITMODE_OR, &value);
+    if (rc == 0) {
+      unsigned int state = (unsigned int)(value & 0xffffu);
+
+      if (state == SYSTEM_STATE_SUSPEND_ON_GOING)
+        saw_suspend = 1;
+      if (saw_suspend && state == SYSTEM_STATE_MAIN_ON_STANDBY) {
+        int wake_rc;
+        printf("10.60 auto-wake: MAIN_ON_STANDBY reached; requesting wake\n");
+        wake_rc = sceSystemStateMgrWakeUp(SYSTEM_STATE_WAKE_MISC);
+        printf("10.60 auto-wake: wake request returned 0x%x\n", wake_rc);
+        sceKernelCloseEventFlag(event_flag);
+        return NULL;
+      }
+    } else if ((uint32_t)rc != SYSTEM_STATE_EBUSY) {
+      printf("10.60 auto-wake: event poll failed: 0x%x\n", rc);
+    }
+
+    /*
+     * Keep the watcher responsive during the short suspend transition
+     * without burning a full CPU while the system is still WORKING.
+     */
+    usleep(saw_suspend ? 1000 : 10000);
+  }
+}
+
+static int start_auto_wake(void)
+{
+  pthread_t thread;
+  int rc = pthread_create(&thread, NULL, auto_wake_thread, NULL);
+
+  if (rc != 0)
+    return rc;
+  pthread_detach(thread);
+  return 0;
+}
+#endif
+
 
 static int readk(uint64_t va, void *out, size_t len)
 {
@@ -366,8 +463,19 @@ int hv1060_run(void)
            "BYEPERVISOR_1060_ARMED gate=%016lx ist6=%016lx state=%016lx\n",
            armed_gate, armed_ist, state);
   printf("%s", arm_report);
-  notifyf("Byepervisor 10.60 hook armed; enter rest mode and resume");
-  send_1060_result(arm_report);
+  send_arm_report_async(arm_report);
+#ifdef BYEPERVISOR_1060_AUTO_WAKE
+  r = start_auto_wake();
+  if (r)
+    notifyf("10.60 auto-wake watcher failed (%d); wake manually if needed", r);
+  else
+    printf("10.60 experimental auto-wake watcher armed\n");
+#endif
+  notifyf("Byepervisor 10.60 hook armed; entering rest mode in 3 seconds");
+  sleep(3);
+  r = sceSystemStateMgrEnterStandby();
+  if (r != 0)
+    notifyf("10.60 automatic rest request failed (0x%x); enter rest manually", r);
   for (;;) {
     r = check_results(cave, tss, saved, gate[0], gate[1]);
     if (r) return r == 1 ? 0 : r;
