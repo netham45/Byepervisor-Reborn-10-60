@@ -16,12 +16,13 @@ extern unsigned int break_hv_len;
 extern int send_1060_result(const char *result);
 int sceSystemStateMgrEnterStandby(void);
 int sceSystemStateMgrStartVshAutoUpdateTimer(void);
+int sceSystemStateMgrWaitVshAutoUpdateVerifyDone(void);
 int sceRegMgrGetBin(long key, void *value, int size);
 int sceRegMgrSetBin(long key, const void *value, int size);
 
 #define SYSTEM_UPDATE_NEXT_CHECK 0x02800700L
 #define SCE_RTC_TICKS_PER_SECOND 1000000ULL
-#define AUTO_WAKE_DELAY_SECONDS 60ULL
+#define AUTO_WAKE_DELAY_SECONDS 300ULL
 
 #define NCPU 16
 #define AP_PA 0x3ffff000ULL
@@ -76,13 +77,20 @@ static int restore_vsh_auto_update_next_check(uint64_t saved)
 
 static int arm_vsh_auto_update_wake(uint64_t delay_seconds,
                                     uint64_t *scheduled_tick,
-                                    uint64_t *saved_tick)
+                                    uint64_t *saved_tick,
+                                    int *timer_result,
+                                    int *wait_result)
 {
   typedef int (*rtc_get_current_tick_fn)(uint64_t *);
   void *rtc = NULL;
   rtc_get_current_tick_fn get_tick = NULL;
   uint64_t saved = 0, now = 0, wake = 0, verify = 0;
-  int rc = -1, arm_rc = -1;
+  int rc = -1, arm_rc = -1, wait_rc = -1;
+
+  if (timer_result)
+    *timer_result = -1;
+  if (wait_result)
+    *wait_result = -1;
 
   rc = sceRegMgrGetBin(SYSTEM_UPDATE_NEXT_CHECK, &saved, sizeof(saved));
   if (rc != 0) {
@@ -132,16 +140,27 @@ static int arm_vsh_auto_update_wake(uint64_t delay_seconds,
   }
 
   /*
-   * Diagnostic experiment: keep SYSTEM_UPDATE_next_check set across standby.
-   * If StartVshAutoUpdateTimer() only enables a scheduler which consumes this
-   * registry value later, restoring it here would cancel the wake deadline.
+   * StartVshAutoUpdateTimer() only posts a request to SysCore. Keep
+   * SYSTEM_UPDATE_next_check set until SysCore signals that verification is
+   * complete, then retain it across standby for the wake experiment.
    */
   arm_rc = sceSystemStateMgrStartVshAutoUpdateTimer();
-  printf("10.60 auto-wake: now=%016lx wake=%016lx arm=0x%x (next_check retained)\n",
-         now, wake, arm_rc);
+  if (timer_result)
+    *timer_result = arm_rc;
   if (arm_rc != 0) {
+    printf("10.60 auto-wake: timer request failed: 0x%x\n", arm_rc);
     restore_vsh_auto_update_next_check(saved);
     return arm_rc;
+  }
+
+  wait_rc = sceSystemStateMgrWaitVshAutoUpdateVerifyDone();
+  if (wait_result)
+    *wait_result = wait_rc;
+  printf("10.60 auto-wake: now=%016lx wake=%016lx timer=0x%x wait=0x%x (next_check retained)\n",
+         now, wake, arm_rc, wait_rc);
+  if (wait_rc != 0) {
+    restore_vsh_auto_update_next_check(saved);
+    return wait_rc;
   }
 
   if (scheduled_tick)
@@ -491,27 +510,31 @@ int hv1060_run(void)
     uint64_t wake_tick = 0;
     uint64_t saved_next_check = 0;
     uint64_t pre_standby_next_check = 0;
-    int timer_rc = arm_vsh_auto_update_wake(AUTO_WAKE_DELAY_SECONDS,
-                                             &wake_tick,
-                                             &saved_next_check);
+    int timer_rc = -1;
+    int wait_rc = -1;
+    int autowake_rc = arm_vsh_auto_update_wake(AUTO_WAKE_DELAY_SECONDS,
+                                                &wake_tick,
+                                                &saved_next_check,
+                                                &timer_rc,
+                                                &wait_rc);
 
     snprintf(arm_report, sizeof(arm_report),
-             "BYEPERVISOR_1060_ARMED gate=%016lx ist6=%016lx state=%016lx autowake=%d timer_rc=%d wake_tick=%016lx saved_next_check=%016lx\n",
-             armed_gate, armed_ist, state, timer_rc == 0, timer_rc, wake_tick,
-             saved_next_check);
+             "BYEPERVISOR_1060_ARMED gate=%016lx ist6=%016lx state=%016lx autowake=%d timer_rc=%d wait_rc=%d wake_tick=%016lx saved_next_check=%016lx\n",
+             armed_gate, armed_ist, state, autowake_rc == 0, timer_rc, wait_rc,
+             wake_tick, saved_next_check);
     printf("%s", arm_report);
     send_arm_report_async(arm_report);
-    if (timer_rc != 0) {
-      notifyf("10.60 wake timer arm failed (0x%x); manual wake may be required",
-              timer_rc);
+    if (autowake_rc != 0) {
+      notifyf("10.60 wake timer setup failed (timer=0x%x wait=0x%x); manual wake may be required",
+              timer_rc, wait_rc);
     } else {
-      notifyf("Byepervisor 10.60 hook armed; wake timer +%lus retained across rest; rest in 3 seconds",
+      notifyf("Byepervisor 10.60 hook armed; SysCore verified wake timer +%lus; rest in 3 seconds",
               (unsigned long)AUTO_WAKE_DELAY_SECONDS);
     }
 
     sleep(3);
 
-    if (timer_rc == 0) {
+    if (autowake_rc == 0) {
       int verify_rc = sceRegMgrGetBin(SYSTEM_UPDATE_NEXT_CHECK,
                                       &pre_standby_next_check,
                                       sizeof(pre_standby_next_check));
@@ -530,7 +553,7 @@ int hv1060_run(void)
     for (;;) {
       r = check_results(cave, tss, saved, gate[0], gate[1]);
       if (r) {
-        if (timer_rc == 0) {
+        if (autowake_rc == 0) {
           int restore_rc = restore_vsh_auto_update_next_check(saved_next_check);
           if (restore_rc != 0)
             notifyf("10.60 resumed but next_check restore failed (0x%x)",

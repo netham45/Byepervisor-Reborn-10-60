@@ -37,25 +37,27 @@ and all 16 IST6 slots; a failure can hang or shut down the console. Connect
 to TCP port 9633 immediately after launch for `BYEPERVISOR_1060_ARMED`
 **before** entering rest mode. After waking, collect
 `BYEPERVISOR_1060_ARM result=0`; zero means the AP verified 16/16 VMCBs
-and all 16 IST6 slots were restored. The payload now requests rest mode automatically three seconds after the
-10.60 carrier reports that the hook is armed. The arm report is sent from
-a detached helper so the 30-second TCP listener no longer blocks the rest
-transition.
+and all 16 IST6 slots were restored. The payload now requests rest mode
+automatically three seconds after SysCore confirms the auto-update timer
+request. The arm report is sent from a detached helper so the 30-second TCP
+listener no longer blocks the rest transition.
 
 The 10.60 carrier now tests a pre-S3 timed-wake path instead of trying
 to execute wake code after the CPU has already entered standby. Before
 requesting rest, it reads and saves the 8-byte
 `SYSTEM_UPDATE_next_check` registry value (`0x02800700`), temporarily
-sets it to `sceRtcGetCurrentTick() + 20 seconds`, calls
-`sceSystemStateMgrStartVshAutoUpdateTimer()`, and immediately restores
-and verifies the original registry value. The arm report includes
-`autowake=1 timer_rc=0 wake_tick=...` when all of those pre-S3 steps
-succeed. This is still a hardware-validation path: `timer_rc=0` proves
-the VSH timer API accepted the schedule and the registry was restored, but
-the live console test determines whether that API snapshots
-`SYSTEM_UPDATE_next_check` into the always-on EAP/SYSPM wake scheduler.
-If it does not wake, wake manually and the normal resume verification path
-continues.
+sets it to `sceRtcGetCurrentTick() + 300 seconds`, and calls
+`sceSystemStateMgrStartVshAutoUpdateTimer()`. That API only posts a SysCore
+event, so the carrier waits for
+`sceSystemStateMgrWaitVshAutoUpdateVerifyDone()` before entering standby.
+It retains the scheduled registry value across standby and restores the
+original value after resume. The arm report includes
+`autowake=1 timer_rc=0 wait_rc=0 wake_tick=...` when the request was posted,
+SysCore signaled completion, and the registry value remained scheduled.
+This is still a hardware-validation path: the completion signal does not
+prove that SysCore transferred the deadline into the always-on EAP/SYSPM
+wake scheduler. If it does not wake, wake manually and the normal resume
+verification path continues.
 
 The payload must survive rest mode or be relaunched for post-resume cleanup;
 Payload Manager persistence has not been verified. Do not use this on a
