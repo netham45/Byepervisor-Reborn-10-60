@@ -28,7 +28,12 @@ ELF := byepervisor_reborn.elf
 PAYLOAD_DIR := break_hv_payload
 PAYLOAD_HDR := $(PAYLOAD_DIR)/break_hv.h
 
+AUTO_WAKE ?= 1
+
 CFLAGS := -Wall -Werror -Wno-unused-function -g -I./include
+ifeq ($(AUTO_WAKE),1)
+CFLAGS += -DBYEPERVISOR_1060_AUTO_WAKE
+endif
 LDLIBS += -lSceSystemService
 
 all: $(ELF)
