@@ -5,6 +5,7 @@
 #include <stdint.h>
 #include <pthread.h>
 #include <unistd.h>
+#include <dlfcn.h>
 #include <ps5/kernel.h>
 #include "kdlsym.h"
 #include "khook.h"
@@ -14,22 +15,13 @@ extern unsigned char break_hv[];
 extern unsigned int break_hv_len;
 extern int send_1060_result(const char *result);
 int sceSystemStateMgrEnterStandby(void);
-int sceSystemStateMgrWakeUp(uint16_t trigger);
+int sceSystemStateMgrStartVshAutoUpdateTimer(void);
+int sceRegMgrGetBin(long key, void *value, int size);
+int sceRegMgrSetBin(long key, const void *value, int size);
 
-typedef intptr_t system_state_event_flag_t;
-int sceKernelOpenEventFlag(system_state_event_flag_t *ef, const char *name);
-int sceKernelPollEventFlag(system_state_event_flag_t ef,
-                           unsigned long long bit_pattern,
-                           unsigned int wait_mode,
-                           unsigned long long *result_pattern);
-int sceKernelCloseEventFlag(system_state_event_flag_t ef);
-
-#define SYSTEM_STATE_SUSPEND_ON_GOING 300
-#define SYSTEM_STATE_MAIN_ON_STANDBY 500
-#define SYSTEM_STATE_WAITMODE_OR 2u
-#define SYSTEM_STATE_ALL_BITS 0xffffffffffffffffULL
-#define SYSTEM_STATE_EBUSY 0x80020010u
-#define SYSTEM_STATE_WAKE_MISC 1u
+#define SYSTEM_UPDATE_NEXT_CHECK 0x02800700L
+#define SCE_RTC_TICKS_PER_SECOND 1000000ULL
+#define AUTO_WAKE_DELAY_SECONDS 20ULL
 
 #define NCPU 16
 #define AP_PA 0x3ffff000ULL
@@ -68,60 +60,92 @@ static void send_arm_report_async(const char *report)
     printf("10.60 could not start async arm-report thread\n");
 }
 
-#ifdef BYEPERVISOR_1060_AUTO_WAKE
-static void *auto_wake_thread(void *unused)
+static int arm_vsh_auto_update_wake(uint64_t delay_seconds,
+                                    uint64_t *scheduled_tick)
 {
-  system_state_event_flag_t event_flag = -1;
-  int saw_suspend = 0;
-  int rc;
+  typedef int (*rtc_get_current_tick_fn)(uint64_t *);
+  void *rtc = NULL;
+  rtc_get_current_tick_fn get_tick = NULL;
+  uint64_t saved = 0, now = 0, wake = 0, verify = 0;
+  int rc = -1, arm_rc = -1, restore_rc = 0;
 
-  (void)unused;
-  rc = sceKernelOpenEventFlag(&event_flag, "SceSystemStateMgrInfo");
-  if (rc < 0) {
-    printf("10.60 auto-wake: open SceSystemStateMgrInfo failed: 0x%x\n", rc);
-    return NULL;
-  }
-
-  for (;;) {
-    unsigned long long value = 0;
-    rc = sceKernelPollEventFlag(event_flag, SYSTEM_STATE_ALL_BITS,
-                                SYSTEM_STATE_WAITMODE_OR, &value);
-    if (rc == 0) {
-      unsigned int state = (unsigned int)(value & 0xffffu);
-
-      if (state == SYSTEM_STATE_SUSPEND_ON_GOING)
-        saw_suspend = 1;
-      if (saw_suspend && state == SYSTEM_STATE_MAIN_ON_STANDBY) {
-        int wake_rc;
-        printf("10.60 auto-wake: MAIN_ON_STANDBY reached; requesting wake\n");
-        wake_rc = sceSystemStateMgrWakeUp(SYSTEM_STATE_WAKE_MISC);
-        printf("10.60 auto-wake: wake request returned 0x%x\n", wake_rc);
-        sceKernelCloseEventFlag(event_flag);
-        return NULL;
-      }
-    } else if ((uint32_t)rc != SYSTEM_STATE_EBUSY) {
-      printf("10.60 auto-wake: event poll failed: 0x%x\n", rc);
-    }
-
-    /*
-     * Keep the watcher responsive during the short suspend transition
-     * without burning a full CPU while the system is still WORKING.
-     */
-    usleep(saw_suspend ? 1000 : 10000);
-  }
-}
-
-static int start_auto_wake(void)
-{
-  pthread_t thread;
-  int rc = pthread_create(&thread, NULL, auto_wake_thread, NULL);
-
-  if (rc != 0)
+  rc = sceRegMgrGetBin(SYSTEM_UPDATE_NEXT_CHECK, &saved, sizeof(saved));
+  if (rc != 0) {
+    printf("10.60 auto-wake: read SYSTEM_UPDATE_next_check failed: 0x%x\n", rc);
     return rc;
-  pthread_detach(thread);
+  }
+
+  rtc = dlopen("libSceRtc.sprx", RTLD_LAZY);
+  if (!rtc) {
+    printf("10.60 auto-wake: dlopen(libSceRtc.sprx) failed: %s\n", dlerror());
+    return -1;
+  }
+  get_tick = (rtc_get_current_tick_fn)dlsym(rtc, "sceRtcGetCurrentTick");
+  if (!get_tick) {
+    printf("10.60 auto-wake: dlsym(sceRtcGetCurrentTick) failed: %s\n", dlerror());
+    dlclose(rtc);
+    return -1;
+  }
+
+  rc = get_tick(&now);
+  if (rc != 0) {
+    printf("10.60 auto-wake: sceRtcGetCurrentTick failed: 0x%x\n", rc);
+    dlclose(rtc);
+    return rc;
+  }
+  dlclose(rtc);
+
+  if (delay_seconds > UINT64_MAX / SCE_RTC_TICKS_PER_SECOND ||
+      now > UINT64_MAX - delay_seconds * SCE_RTC_TICKS_PER_SECOND) {
+    printf("10.60 auto-wake: RTC tick overflow\n");
+    return -1;
+  }
+  wake = now + delay_seconds * SCE_RTC_TICKS_PER_SECOND;
+
+  rc = sceRegMgrSetBin(SYSTEM_UPDATE_NEXT_CHECK, &wake, sizeof(wake));
+  if (rc != 0) {
+    printf("10.60 auto-wake: write SYSTEM_UPDATE_next_check failed: 0x%x\n", rc);
+    return rc;
+  }
+
+  rc = sceRegMgrGetBin(SYSTEM_UPDATE_NEXT_CHECK, &verify, sizeof(verify));
+  if (rc != 0 || verify != wake) {
+    printf("10.60 auto-wake: next_check verify failed rc=0x%x value=%016lx expected=%016lx\n",
+           rc, verify, wake);
+    restore_rc = sceRegMgrSetBin(SYSTEM_UPDATE_NEXT_CHECK, &saved, sizeof(saved));
+    if (restore_rc != 0)
+      printf("10.60 auto-wake: restoring next_check failed: 0x%x\n", restore_rc);
+    return rc != 0 ? rc : -1;
+  }
+
+  /*
+   * This is Sony's VSH standby scheduler.  The working hypothesis, based on
+   * the 8-byte SYSTEM_UPDATE_next_check registry field and the exported API,
+   * is that this call snapshots/pushes next_check into the always-on EAP/
+   * SYSPM side.  Restore the registry value immediately after the arm call so
+   * the experiment does not leave the updater's persistent schedule changed.
+   */
+  arm_rc = sceSystemStateMgrStartVshAutoUpdateTimer();
+
+  restore_rc = sceRegMgrSetBin(SYSTEM_UPDATE_NEXT_CHECK, &saved, sizeof(saved));
+  if (restore_rc == 0) {
+    verify = ~saved;
+    restore_rc = sceRegMgrGetBin(SYSTEM_UPDATE_NEXT_CHECK, &verify, sizeof(verify));
+    if (restore_rc == 0 && verify != saved)
+      restore_rc = -1;
+  }
+
+  printf("10.60 auto-wake: now=%016lx wake=%016lx arm=0x%x restore=0x%x\n",
+         now, wake, arm_rc, restore_rc);
+  if (restore_rc != 0)
+    return restore_rc;
+  if (arm_rc != 0)
+    return arm_rc;
+
+  if (scheduled_tick)
+    *scheduled_tick = wake;
   return 0;
 }
-#endif
 
 
 static int readk(uint64_t va, void *out, size_t len)
@@ -459,25 +483,21 @@ int hv1060_run(void)
     }
     return -16;
   }
-#ifdef BYEPERVISOR_1060_AUTO_WAKE
-  snprintf(arm_report, sizeof(arm_report),
-           "BYEPERVISOR_1060_ARMED gate=%016lx ist6=%016lx state=%016lx autowake=1\n",
-           armed_gate, armed_ist, state);
-#else
-  snprintf(arm_report, sizeof(arm_report),
-           "BYEPERVISOR_1060_ARMED gate=%016lx ist6=%016lx state=%016lx autowake=0\n",
-           armed_gate, armed_ist, state);
-#endif
-  printf("%s", arm_report);
-  send_arm_report_async(arm_report);
-#ifdef BYEPERVISOR_1060_AUTO_WAKE
-  r = start_auto_wake();
-  if (r)
-    notifyf("10.60 auto-wake watcher failed (%d); wake manually if needed", r);
-  else
-    printf("10.60 experimental auto-wake watcher armed\n");
-#endif
-  notifyf("Byepervisor 10.60 hook armed; entering rest mode in 3 seconds");
+  {
+    uint64_t wake_tick = 0;
+    int timer_rc = arm_vsh_auto_update_wake(AUTO_WAKE_DELAY_SECONDS, &wake_tick);
+
+    snprintf(arm_report, sizeof(arm_report),
+             "BYEPERVISOR_1060_ARMED gate=%016lx ist6=%016lx state=%016lx autowake=%d timer_rc=%d wake_tick=%016lx\n",
+             armed_gate, armed_ist, state, timer_rc == 0, timer_rc, wake_tick);
+    printf("%s", arm_report);
+    send_arm_report_async(arm_report);
+    if (timer_rc != 0)
+      notifyf("10.60 wake timer arm failed (0x%x); manual wake may be required", timer_rc);
+    else
+      notifyf("Byepervisor 10.60 hook armed; wake timer +%lus; rest in 3 seconds",
+              (unsigned long)AUTO_WAKE_DELAY_SECONDS);
+  }
   sleep(3);
   r = sceSystemStateMgrEnterStandby();
   if (r != 0)
