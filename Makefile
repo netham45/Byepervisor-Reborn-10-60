@@ -29,7 +29,7 @@ PAYLOAD_DIR := break_hv_payload
 PAYLOAD_HDR := $(PAYLOAD_DIR)/break_hv.h
 
 CFLAGS := -Wall -Werror -Wno-unused-function -g -I./include
-LDLIBS += -lSceSystemService -lSceRegMgr
+LDLIBS += -lSceSystemService
 
 all: $(ELF)
 

@@ -37,33 +37,27 @@ and all 16 IST6 slots; a failure can hang or shut down the console. Connect
 to TCP port 9633 immediately after launch for `BYEPERVISOR_1060_ARMED`
 **before** entering rest mode. After waking, collect
 `BYEPERVISOR_1060_ARM result=0`; zero means the AP verified 16/16 VMCBs
-and all 16 IST6 slots were restored. The payload now requests rest mode
-automatically three seconds after posting the verified VSH auto-update
-transition. The arm report is sent from a detached helper so the 30-second
-TCP listener no longer blocks the rest transition.
+and all 16 IST6 slots were restored. The payload requests rest mode
+automatically three seconds after arming the hook. The arm report is sent
+from a detached helper so the 30-second TCP listener no longer blocks the
+rest transition. Wake the console manually.
 
-The 10.60 carrier tests a pre-S3 timed-wake path instead of trying to
-execute wake code after the CPU has already entered standby. Before
-requesting rest, it reads and saves the 8-byte
-`SYSTEM_UPDATE_next_check` registry value (`0x02800700`), temporarily
-sets it to `sceRtcGetCurrentTick() + 60 seconds`, and calls
-`sceSystemStateMgrStartVshAutoUpdateTimer()`. That API clears the
-verification-complete flag and posts event `0x01000000`; the carrier waits
-for `sceSystemStateMgrWaitVshAutoUpdateVerifyDone()`, then calls
-`sceSystemStateMgrVshAutoUpdate()` to post the adjacent `0x02000000`
-transition. After the existing three-second transfer window, it restores the
-original registry value before entering standby. This makes the deadline
-one-shot: leaving an expired `SYSTEM_UPDATE_next_check` value in place caused
-VSH to request rest again immediately after wake. The arm report includes
-`autowake=1 timer_rc=0 wait_rc=0 update_rc=0 wake_tick=...` when all three
-state-manager transitions succeeded.
+The attempted timed-wake path was removed after hardware testing showed that
+it schedules another rest transition instead of a wake. Setting
+`SYSTEM_UPDATE_next_check`, calling
+`sceSystemStateMgrStartVshAutoUpdateTimer()`, and posting
+`sceSystemStateMgrVshAutoUpdate()` caused VSH to display its 60-second rest
+countdown after the first manual wake. If the console was rested again, the
+deadline produced another rest/flicker roughly 60 seconds later.
 
-This remains a hardware-validation path. The reviewed 10.60 kernel, SysCore,
-and mini-SysCore binaries expose no RTC-alarm ioctl and do not consume
-`SYSTEM_UPDATE_next_check`; the observed wake establishes that the VSH
-transition transfers enough state to the always-on scheduler. Restoring the
-registry value before standby prevents that expired deadline from being
-consumed again after resume.
+The local 10.60 `libSceSystemService.sprx` confirms those APIs post the
+`0x01000000` verification and `0x02000000` auto-update state transitions;
+neither programs a wake alarm. `sceSystemStateMgrWakeUp(reason)` only waits
+for state 500 and posts event `0x800`; it accepts no deadline. The reviewed
+10.60 kernel, SysCore, and mini-SysCore binaries expose no RTC-alarm setter
+that a suspended payload can use. Automatic timed wake therefore remains
+unsupported by this carrier; claiming success from the auto-update return
+codes was incorrect.
 
 The payload must survive rest mode or be relaunched for post-resume cleanup;
 Payload Manager persistence has not been verified. Do not use this on a
