@@ -49,11 +49,13 @@ atomically installing
 `timeList` must be an array of RFC3339 strings, which ShellCore parses with
 `sceRtcParseRFC3339` and compares against `sceRtcGetCurrentTick`. The carrier
 uses one UTC timestamp, calls `fsync`, and enters rest mode only after the
-schedule is durable. Any existing schedule is renamed aside and restored
-immediately after resume; a later launch also recovers a backup left by a
-payload that did not survive resume. Schedule setup failure aborts and rolls
-back the kernel hook instead of leaving the console asleep without an armed
-wake source.
+schedule is durable. Because `sceSystemStateMgrEnterStandby()` only queues the
+transition, the schedule stays installed until the AP writes its post-resume
+completion marker; return from the standby request is not treated as proof that
+sleep occurred. Any existing schedule is then restored, and a later launch
+also recovers a backup left by a payload that did not survive resume. Schedule
+setup failure aborts and rolls back the kernel hook instead of leaving the
+console asleep without an armed wake source.
 
 This EAP schedule path replaces the failed motherboard CMOS/ACPI and
 x86 software-timer experiments. The kernel standby request itself carries no

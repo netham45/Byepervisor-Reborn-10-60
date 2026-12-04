@@ -670,15 +670,19 @@ int hv1060_run(void)
     notifyf("10.60 automatic rest request failed (0x%x); rolling back hook", r);
     goto rollback;
   }
-  wake_schedule_rc = restore_eap_wake_schedule(&wake_schedule);
-  if (wake_schedule_rc != 0)
-    notifyf("10.60 resumed; EAP wake schedule restore failed (%d)",
-            wake_schedule_rc);
-
+  // EnterStandby queues the transition and returns before physical suspend.
+  // Keep the EAP schedule installed until the AP resume marker proves that
+  // the console has actually completed a sleep/wake cycle.
   for (;;) {
     r = check_results(cave, tss, saved, gate[0], gate[1]);
     if (r) {
-      return r == 1 ? 0 : r;
+      wake_schedule_rc = restore_eap_wake_schedule(&wake_schedule);
+      if (wake_schedule_rc != 0)
+        notifyf("10.60 resumed; EAP wake schedule restore failed (%d)",
+                wake_schedule_rc);
+      if (r == 1)
+        return wake_schedule_rc == 0 ? 0 : -20;
+      return r;
     }
     sceKernelSleep(1);
   }
