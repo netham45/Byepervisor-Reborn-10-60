@@ -22,7 +22,7 @@ int sceRegMgrSetBin(long key, const void *value, int size);
 
 #define SYSTEM_UPDATE_NEXT_CHECK 0x02800700L
 #define SCE_RTC_TICKS_PER_SECOND 1000000ULL
-#define AUTO_WAKE_DELAY_SECONDS 300ULL
+#define AUTO_WAKE_DELAY_SECONDS 60ULL
 
 #define NCPU 16
 #define AP_PA 0x3ffff000ULL

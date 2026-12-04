@@ -46,7 +46,7 @@ The 10.60 carrier now tests a pre-S3 timed-wake path instead of trying
 to execute wake code after the CPU has already entered standby. Before
 requesting rest, it reads and saves the 8-byte
 `SYSTEM_UPDATE_next_check` registry value (`0x02800700`), temporarily
-sets it to `sceRtcGetCurrentTick() + 300 seconds`, and calls
+sets it to `sceRtcGetCurrentTick() + 60 seconds`, and calls
 `sceSystemStateMgrStartVshAutoUpdateTimer()`. That API only posts a SysCore
 event, so the carrier waits for
 `sceSystemStateMgrWaitVshAutoUpdateVerifyDone()` before entering standby.
