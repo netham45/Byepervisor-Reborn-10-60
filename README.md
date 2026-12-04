@@ -42,25 +42,28 @@ automatically three seconds after arming the hook. The arm report is sent
 from a detached helper so the 30-second TCP listener no longer blocks the
 rest transition.
 
-The 10.60 carrier sets `SYSTEM_UPDATE_next_check` to 60 seconds in the
-future and starts the VSH auto-update timer before requesting standby. It
-does not call `sceSystemStateMgrVshAutoUpdate()`: local 10.60 disassembly
-shows that `StartVshAutoUpdateTimer()` posts request bit `0x01000000`, while
-`VshAutoUpdate()` posts the separate immediate-action bit `0x02000000`.
-The failed version posted both before standby; this version leaves only the
-timer request pending.
+The 10.60 carrier programs the motherboard RTC alarm directly before
+standby. The earlier `SYSTEM_UPDATE_next_check` and
+`sceSystemStateMgrStartVshAutoUpdateTimer()` experiments only posted VSH
+service requests; successful return values did not arm a hardware wake
+source, and hardware testing confirmed that the console stayed asleep.
 
-The carrier now patches that exact 10.60 mini-syscore decision for one sleep
-cycle. The dumped `/system/sys/mini-syscore.elf` checks DIP switch `0x3e` at
-`0x401915`; a nonzero result reaches `Repeat system suspend` and loops back to
-`sceKernelSuspendSystem`. Before standby, the carrier targets mini-syscore's
-boot process (PID 1), validates its full instruction signature, and changes
-only the conditional branch at `0x401921` from `JZ` to `JMP`. This lets the
-programmed low-power timer wake proceed into a full GameOS resume. The carrier
-validates the original bytes before writing, verifies the write, and restores
-both the branch and the original update deadline after resume. If the process,
-mapping, or signature does not match, it refuses the patch and reports that
-manual wake is required.
+The carrier resolves the live process's verified `getuid` syscall entry and
+uses the existing one-shot kernel hook to call the 10.60 kernel's
+`AcpiOsReadPort`, `AcpiOsWritePort`, and `AcpiEnableEvent` implementations.
+It reads the CMOS format and current time, writes an exact alarm 60 seconds
+ahead, enables the RTC alarm interrupt and ACPI RTC fixed event, then installs
+the normal S3 exploit hook. The original RTC status register is restored
+after resume.
+
+The carrier also patches the exact 10.60 mini-syscore repeat-suspend decision
+for one sleep cycle. The dumped `/system/sys/mini-syscore.elf` checks DIP
+switch `0x3e` at `0x401915`; a nonzero result reaches
+`Repeat system suspend` and loops back to `sceKernelSuspendSystem`. Before
+standby, the carrier targets mini-syscore's boot process (PID 1), validates
+its full instruction signature, and changes only the conditional branch at
+`0x401921` from `JZ` to `JMP`. It restores that byte after resume. Any
+process, mapping, signature, RTC, or ACPI mismatch aborts before standby.
 
 The payload must survive rest mode or be relaunched for post-resume cleanup;
 Payload Manager persistence has not been verified. Do not use this on a
