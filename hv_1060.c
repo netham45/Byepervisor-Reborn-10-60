@@ -1,14 +1,11 @@
 // 10.60 GameOS-return carrier. Layout and 16-CPU IST fallbacks follow
 // ps5-linux-loader/source/hv_defeat_1160.c (GPL-3.0); no Linux takeover hooks.
 #include <stdio.h>
-#include <stdlib.h>
 #include <string.h>
 #include <stdint.h>
 #include <pthread.h>
 #include <unistd.h>
 #include <dlfcn.h>
-#include <sys/sysctl.h>
-#include <sys/user.h>
 #include <ps5/kernel.h>
 #include "kdlsym.h"
 #include "khook.h"
@@ -172,24 +169,36 @@ static int readq(uint64_t va, uint64_t *out);
 
 static int process_va_to_pa(uint64_t proc, uint64_t va, uint64_t *pa)
 {
-  uint64_t vmspace, pmap, pde, pte;
+  static const int shifts[] = { 39, 30, 21, 12 };
+  uint64_t vmspace, pmap, table, entry;
 
   if (!proc || readq(proc + KERNEL_OFFSET_PROC_P_VMSPACE, &vmspace) ||
       !vmspace || readq(vmspace + KERNEL_OFFSET_VMSPACE_VM_PMAP, &pmap) ||
-      !pmap || find_pde(pmap, va, &pde) == UINT64_MAX ||
-      !PDE_FIELD(pde, PRESENT))
+      !pmap || readq(pmap + KERNEL_OFFSET_PMAP_PM_PML4, &table) || !table)
     return -1;
 
-  if (PDE_FIELD(pde, PS)) {
-    *pa = (pde & 0x000fffffffe00000ULL) | (va & 0x1fffff);
-    return 0;
+  for (int level = 0; level < 4; ++level) {
+    uint64_t entry_addr = table + (((va >> shifts[level]) & 0x1ff) * 8);
+
+    if (readq(entry_addr, &entry) || !(entry & 1))
+      return -1;
+    if (level == 1 && (entry & 0x80)) {
+      *pa = (entry & 0x000fffffc0000000ULL) | (va & 0x3fffffff);
+      return 0;
+    }
+    if (level == 2 && (entry & 0x80)) {
+      *pa = (entry & 0x000fffffffe00000ULL) | (va & 0x1fffff);
+      return 0;
+    }
+    if (level == 3) {
+      *pa = (entry & 0x000ffffffffff000ULL) | (va & 0xfff);
+      return 0;
+    }
+    table = kdldmap(entry & 0x000ffffffffff000ULL);
+    if (!table)
+      return -1;
   }
-  if (find_pte(pmap, va, &pte) == UINT64_MAX ||
-      !PDE_FIELD(pte, PRESENT))
-    return -1;
-
-  *pa = PDE_ADDR(pte) | (va & 0xfff);
-  return 0;
+  return -1;
 }
 
 static int patch_mini_syscore_repeat_suspend(uint64_t *patch_pa)
@@ -198,55 +207,44 @@ static int patch_mini_syscore_repeat_suspend(uint64_t *patch_pa)
       0xbf, 0x3e, 0x00, 0x00, 0x00, 0xe8, 0xa1,
       0x59, 0x02, 0x00, 0x85, 0xc0, 0x74, 0x11,
   };
-  int mib[] = { CTL_KERN, KERN_PROC, KERN_PROC_ALL, 0 };
-  uint8_t *processes = NULL;
-  size_t size = 0, remaining;
-  int rc = -1;
+  uint64_t proc = kernel_get_proc(1);
+  uint64_t pa;
+  uint8_t actual[sizeof(signature)];
+  uint8_t branch = 0xeb, verify = 0;
 
   *patch_pa = 0;
-  if (sysctl(mib, 4, NULL, &size, NULL, 0) != 0 || size == 0)
+  if (!proc) {
+    printf("10.60 auto-wake: PID 1 proc unavailable\n");
     return -1;
-  size += size / 8 + 8 * sizeof(struct kinfo_proc);
-  processes = malloc(size);
-  if (!processes)
-    return -1;
-  if (sysctl(mib, 4, processes, &size, NULL, 0) != 0)
-    goto out;
-
-  remaining = size;
-  for (uint8_t *entry = processes; remaining >= sizeof(int);) {
-    struct kinfo_proc *info = (struct kinfo_proc *)entry;
-    uint64_t pa;
-    uint8_t actual[sizeof(signature)];
-    size_t entry_size = info->ki_structsize;
-
-    if (entry_size < sizeof(*info) || entry_size > remaining)
-      break;
-    if (process_va_to_pa(kernel_get_proc(info->ki_pid),
-                         MINI_SYSCORE_REPEAT_CHECK_VA, &pa) == 0 &&
-        kernel_copyout(kdldmap(pa), actual, sizeof(actual)) == 0 &&
-        memcmp(actual, signature, sizeof(signature)) == 0) {
-      uint8_t branch = 0xeb;
-      uint8_t verify = 0;
-
-      pa += MINI_SYSCORE_REPEAT_BRANCH_OFFSET;
-      if (kernel_copyin(&branch, kdldmap(pa), sizeof(branch)) == 0 &&
-          kernel_copyout(kdldmap(pa), &verify, sizeof(verify)) == 0 &&
-          verify == branch) {
-        *patch_pa = pa;
-        printf("10.60 auto-wake: patched mini-syscore pid=%d branch=%lx\n",
-               info->ki_pid, pa);
-        rc = 0;
-      }
-      break;
-    }
-    entry += entry_size;
-    remaining -= entry_size;
+  }
+  if (process_va_to_pa(proc, MINI_SYSCORE_REPEAT_CHECK_VA, &pa) != 0) {
+    printf("10.60 auto-wake: PID 1 mini-syscore VA translation failed\n");
+    return -2;
+  }
+  if (kernel_copyout(kdldmap(pa), actual, sizeof(actual)) != 0) {
+    printf("10.60 auto-wake: PID 1 mini-syscore signature read failed\n");
+    return -3;
+  }
+  if (memcmp(actual, signature, sizeof(signature)) != 0) {
+    printf("10.60 auto-wake: PID 1 signature mismatch: "
+           "%02x%02x%02x%02x %02x%02x%02x%02x "
+           "%02x%02x%02x%02x%02x%02x\n",
+           actual[0], actual[1], actual[2], actual[3],
+           actual[4], actual[5], actual[6], actual[7],
+           actual[8], actual[9], actual[10], actual[11],
+           actual[12], actual[13]);
+    return -4;
   }
 
-out:
-  free(processes);
-  return rc;
+  pa += MINI_SYSCORE_REPEAT_BRANCH_OFFSET;
+  if (kernel_copyin(&branch, kdldmap(pa), sizeof(branch)) != 0 ||
+      kernel_copyout(kdldmap(pa), &verify, sizeof(verify)) != 0 ||
+      verify != branch)
+    return -5;
+
+  *patch_pa = pa;
+  printf("10.60 auto-wake: patched mini-syscore PID 1 branch=%lx\n", pa);
+  return 0;
 }
 
 static int restore_mini_syscore_repeat_suspend(uint64_t patch_pa)

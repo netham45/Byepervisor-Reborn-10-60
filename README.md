@@ -50,9 +50,9 @@ mini-syscore normally sees DIP switch 62 set and immediately repeats suspend.
 The carrier now patches that exact 10.60 mini-syscore decision for one sleep
 cycle. The dumped `/system/sys/mini-syscore.elf` checks DIP switch `0x3e` at
 `0x401915`; a nonzero result reaches `Repeat system suspend` and loops back to
-`sceKernelSuspendSystem`. Before standby, the carrier locates the live
-mini-syscore process by its full instruction signature and changes only the
-conditional branch at `0x401921` from `JZ` to `JMP`. This lets the already
+`sceKernelSuspendSystem`. Before standby, the carrier targets mini-syscore's
+boot process (PID 1), validates its full instruction signature, and changes
+only the conditional branch at `0x401921` from `JZ` to `JMP`. This lets the
 programmed low-power timer wake proceed into a full GameOS resume. The carrier
 validates the original bytes before writing, verifies the write, and restores
 both the branch and the original update deadline after resume. If the process,
