@@ -21,6 +21,7 @@
 #include "break_hv_payload/break_hv.h"
 #ifdef BYEPERVISOR_1060_ARM
 int hv1060_run(void);
+const char *hv1060_result_detail(void);
 #endif
 
 #define STATE_ARMED               0x4B484F4F4B454401ULL // 'KHOOKED.'
@@ -381,8 +382,10 @@ static int smoke_1060_data_read(int report_to_host)
 static int run_1060_carrier(void)
 {
   int result = hv1060_run();
-  char message[80];
-  snprintf(message, sizeof(message), "BYEPERVISOR_1060_ARM result=%d\n", result);
+  const char *detail = hv1060_result_detail();
+  char message[640];
+  snprintf(message, sizeof(message), "BYEPERVISOR_1060_ARM result=%d %s\n",
+           result, detail[0] ? detail : "icc=unavailable");
   printf("%s", message);
   if (send_1060_result(message) != 0)
     printf("10.60 result listener was not collected\n");

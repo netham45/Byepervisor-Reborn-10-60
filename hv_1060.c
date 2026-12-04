@@ -6,10 +6,6 @@
 #include <pthread.h>
 #include <unistd.h>
 #include <sys/syscall.h>
-#include <errno.h>
-#include <fcntl.h>
-#include <sys/stat.h>
-#include <time.h>
 #include <ps5/kernel.h>
 #include "kdlsym.h"
 #include "khook.h"
@@ -22,11 +18,6 @@ int sceSystemStateMgrEnterStandby(void);
 
 #define MINI_SYSCORE_REPEAT_CHECK_VA 0x401915ULL
 #define MINI_SYSCORE_REPEAT_BRANCH_OFFSET 12U
-#define EAP_WAKE_DELAY_SECONDS 60
-#define EAP_UPDATER_DIR "/system_data/eap/rodata/updater"
-#define EAP_WAKE_PATH EAP_UPDATER_DIR "/best_update_times.json"
-#define EAP_WAKE_TEMP EAP_UPDATER_DIR "/best_update_times.json.byepervisor-new"
-#define EAP_WAKE_BACKUP EAP_UPDATER_DIR "/best_update_times.json.byepervisor-backup"
 
 #define NCPU 16
 #define AP_PA 0x3ffff000ULL
@@ -43,8 +34,13 @@ int sceSystemStateMgrEnterStandby(void);
 #define MARK_DONE 0x444f4e452d415031ULL
 #define CHAIN_MARK 0x434841494e2d3031ULL
 #define TSS_SLOT(base, cpu) ((base) + (uint64_t)(cpu) * 0x68 + 0x4c)
+#define ICC_TRACE_RING_OFFSET 0x3a573c0ULL
+#define ICC_TRACE_INDEX_OFFSET 0x3a575c0ULL
+#define ICC_TRACE_CAPACITY 32U
 
-static char g_arm_report[256];
+
+static char g_arm_report[512];
+static char g_resume_report[512];
 
 static void *send_arm_report_thread(void *unused)
 {
@@ -65,139 +61,11 @@ static void send_arm_report_async(const char *report)
     printf("10.60 could not start async arm-report thread\n");
 }
 
-struct eap_wake_schedule {
-  int installed;
-  int had_original;
-};
-
-static int sync_eap_updater_dir(void)
+const char *hv1060_result_detail(void)
 {
-  int saved_errno;
-  int fd = open(EAP_UPDATER_DIR, O_RDONLY | O_DIRECTORY);
-
-  if (fd < 0)
-    return -errno;
-  if (fsync(fd) != 0) {
-    saved_errno = errno;
-    close(fd);
-    return -saved_errno;
-  }
-  if (close(fd) != 0)
-    return -errno;
-  return 0;
+  return g_resume_report;
 }
 
-static int write_all(int fd, const char *data, size_t size)
-{
-  size_t done = 0;
-
-  while (done != size) {
-    ssize_t written = write(fd, data + done, size - done);
-
-    if (written < 0) {
-      if (errno == EINTR)
-        continue;
-      return -errno;
-    }
-    if (written == 0)
-      return -EIO;
-    done += (size_t)written;
-  }
-  return 0;
-}
-
-static int restore_eap_wake_schedule(struct eap_wake_schedule *schedule)
-{
-  int result;
-
-  if (!schedule->installed && !schedule->had_original)
-    return 0;
-  if (schedule->installed &&
-      unlink(EAP_WAKE_PATH) != 0 && errno != ENOENT)
-    return -errno;
-  schedule->installed = 0;
-  if (schedule->had_original &&
-      rename(EAP_WAKE_BACKUP, EAP_WAKE_PATH) != 0)
-    return -errno;
-  schedule->had_original = 0;
-  result = sync_eap_updater_dir();
-  return result;
-}
-
-static int install_eap_wake_schedule(struct eap_wake_schedule *schedule,
-                                     char *timestamp, size_t timestamp_size)
-{
-  char json[96];
-  struct stat st;
-  struct tm utc;
-  time_t wake_time;
-  int fd = -1;
-  int result;
-  int json_size;
-
-  memset(schedule, 0, sizeof(*schedule));
-  if (stat(EAP_WAKE_BACKUP, &st) == 0) {
-    // Recover an official schedule left behind if a prior payload did not
-    // survive resume.
-    if (unlink(EAP_WAKE_PATH) != 0 && errno != ENOENT)
-      return -errno;
-    if (rename(EAP_WAKE_BACKUP, EAP_WAKE_PATH) != 0)
-      return -errno;
-  } else if (errno != ENOENT) {
-    return -errno;
-  }
-  if (unlink(EAP_WAKE_TEMP) != 0 && errno != ENOENT)
-    return -errno;
-
-  wake_time = time(NULL);
-  if (wake_time <= 0 || wake_time > (time_t)(INT64_MAX - EAP_WAKE_DELAY_SECONDS))
-    return -ERANGE;
-  wake_time += EAP_WAKE_DELAY_SECONDS;
-  if (gmtime_r(&wake_time, &utc) == NULL ||
-      strftime(timestamp, timestamp_size, "%Y-%m-%dT%H:%M:%SZ", &utc) == 0)
-    return -EINVAL;
-  json_size = snprintf(json, sizeof(json),
-                       "{\"timeList\":[\"%s\"]}\n", timestamp);
-  if (json_size < 0 || (size_t)json_size >= sizeof(json))
-    return -EOVERFLOW;
-
-  if (stat(EAP_WAKE_PATH, &st) == 0) {
-    if (rename(EAP_WAKE_PATH, EAP_WAKE_BACKUP) != 0)
-      return -errno;
-    schedule->had_original = 1;
-  } else if (errno != ENOENT) {
-    return -errno;
-  }
-
-  fd = open(EAP_WAKE_TEMP, O_WRONLY | O_CREAT | O_EXCL | O_SYNC, 0644);
-  if (fd < 0) {
-    result = -errno;
-    goto fail;
-  }
-  result = write_all(fd, json, (size_t)json_size);
-  if (result == 0 && fsync(fd) != 0)
-    result = -errno;
-  if (close(fd) != 0 && result == 0)
-    result = -errno;
-  fd = -1;
-  if (result != 0)
-    goto fail;
-  if (rename(EAP_WAKE_TEMP, EAP_WAKE_PATH) != 0) {
-    result = -errno;
-    goto fail;
-  }
-  schedule->installed = 1;
-  result = sync_eap_updater_dir();
-  if (result == 0)
-    return 0;
-
-fail:
-  if (fd >= 0)
-    close(fd);
-  unlink(EAP_WAKE_TEMP);
-  restore_eap_wake_schedule(schedule);
-  return result;
-}
 
 
 
@@ -330,6 +198,101 @@ static int checked_q(uint64_t va, uint64_t value)
 {
   uint64_t actual;
   return writeq(va, value) || readq(va, &actual) || actual != value ? -1 : 0;
+}
+
+struct __attribute__((packed)) icc_trace_entry {
+  uint8_t marker;
+  uint8_t service;
+  uint16_t command;
+  uint16_t size;
+  uint16_t status;
+  uint64_t timestamp;
+};
+
+struct icc_trace_snapshot {
+  uint32_t next;
+  struct icc_trace_entry entries[ICC_TRACE_CAPACITY];
+};
+
+_Static_assert(sizeof(struct icc_trace_entry) == 16,
+               "ICC trace entry layout changed");
+
+static int snapshot_icc_trace(struct icc_trace_snapshot *snapshot)
+{
+  uint32_t before, after;
+
+  for (int attempt = 0; attempt < 3; ++attempt) {
+    if (readk(ktext(ICC_TRACE_INDEX_OFFSET), &before, sizeof(before)) ||
+        readk(ktext(ICC_TRACE_RING_OFFSET), snapshot->entries,
+              sizeof(snapshot->entries)) ||
+        readk(ktext(ICC_TRACE_INDEX_OFFSET), &after, sizeof(after)))
+      return -1;
+    if (before == after && before < ICC_TRACE_CAPACITY) {
+      snapshot->next = before;
+      return 0;
+    }
+  }
+  return -1;
+}
+
+static void format_icc_trace(const struct icc_trace_snapshot *snapshot,
+                             uint32_t start, uint32_t count,
+                             char *output, size_t output_size)
+{
+  size_t used = 0;
+  unsigned emitted = 0;
+
+  if (output_size == 0)
+    return;
+  used = (size_t)snprintf(output, output_size, "icc=");
+  for (uint32_t i = 0; i < count && used < output_size; ++i) {
+    const struct icc_trace_entry *entry =
+        &snapshot->entries[(start + i) & (ICC_TRACE_CAPACITY - 1)];
+    int written;
+
+    if (entry->marker == 0)
+      continue;
+    written = snprintf(output + used, output_size - used,
+                       "%s%02x/%02x/%04x/%04x/%04x",
+                       emitted++ ? "," : "", entry->marker, entry->service,
+                       entry->command, entry->size, entry->status);
+    if (written < 0)
+      break;
+    if ((size_t)written >= output_size - used) {
+      used = output_size;
+      break;
+    }
+    used += (size_t)written;
+  }
+  if (emitted == 0)
+    snprintf(output, output_size, "icc=none");
+}
+
+static void format_icc_tail(char *output, size_t output_size)
+{
+  struct icc_trace_snapshot snapshot;
+
+  if (snapshot_icc_trace(&snapshot) != 0) {
+    snprintf(output, output_size, "icc=read-error");
+    return;
+  }
+  format_icc_trace(&snapshot,
+                   (snapshot.next - 8U) & (ICC_TRACE_CAPACITY - 1), 8,
+                   output, output_size);
+}
+
+static void format_icc_since(const struct icc_trace_snapshot *before,
+                             char *output, size_t output_size)
+{
+  struct icc_trace_snapshot after;
+  uint32_t count;
+
+  if (snapshot_icc_trace(&after) != 0) {
+    snprintf(output, output_size, "icc=read-error");
+    return;
+  }
+  count = (after.next - before->next) & (ICC_TRACE_CAPACITY - 1);
+  format_icc_trace(&after, before->next, count, output, output_size);
 }
 
 
@@ -513,10 +476,10 @@ int hv1060_run(void)
   uint8_t chain_buf[0x800], source[0x800] = {0};
   uint64_t armed_gate, armed_ist, expected_gate, pivot;
   uint64_t mini_patch_pa = 0;
-  struct eap_wake_schedule wake_schedule = {0};
-  char arm_report[256], wake_timestamp[32];
+  struct icc_trace_snapshot icc_before;
+  char arm_report[512], icc_tail[224];
   int mini_patch_rc = -1;
-  int wake_schedule_rc = -1;
+  int icc_before_valid = 0;
   int db_ist, r, rollback_error;
 
   if (kernel_get_fw_version() != 0x10600006 ||
@@ -551,7 +514,10 @@ int hv1060_run(void)
       return -4;
     for (;;) {
       r = check_results(cave, tss, saved, gate[0], gate[1]);
-      if (r) return r == 1 ? 0 : r;
+      if (r) {
+        format_icc_tail(g_resume_report, sizeof(g_resume_report));
+        return r == 1 ? 0 : r;
+      }
       sceKernelSleep(1);
     }
   }
@@ -647,42 +613,35 @@ int hv1060_run(void)
     }
     return -16;
   }
-  wake_schedule_rc = install_eap_wake_schedule(
-      &wake_schedule, wake_timestamp, sizeof(wake_timestamp));
-  if (wake_schedule_rc != 0) {
-    notifyf("10.60 EAP wake setup failed (%d); rolling back hook",
-            wake_schedule_rc);
-    r = -19;
-    goto rollback;
-  }
+  icc_before_valid = snapshot_icc_trace(&icc_before) == 0;
+  format_icc_tail(icc_tail, sizeof(icc_tail));
   snprintf(arm_report, sizeof(arm_report),
-           "BYEPERVISOR_1060_ARMED gate=%016lx ist6=%016lx state=%016lx mini=%x wake=%s\n",
-           armed_gate, armed_ist, state, mini_patch_rc, wake_timestamp);
+           "BYEPERVISOR_1060_ARMED gate=%016lx ist6=%016lx state=%016lx mini=%x %s\n",
+           armed_gate, armed_ist, state, mini_patch_rc, icc_tail);
   printf("%s", arm_report);
   send_arm_report_async(arm_report);
-  notifyf("Byepervisor 10.60 armed; rest in 3 seconds, EAP wake at %s",
-          wake_timestamp);
+  notifyf("Byepervisor 10.60 armed; rest in 3 seconds; tracing ICC handoff");
 
   sleep(3);
   r = sceSystemStateMgrEnterStandby();
   if (r != 0) {
-    restore_eap_wake_schedule(&wake_schedule);
     notifyf("10.60 automatic rest request failed (0x%x); rolling back hook", r);
     goto rollback;
   }
   // EnterStandby queues the transition and returns before physical suspend.
-  // Keep the EAP schedule installed until the AP resume marker proves that
-  // the console has actually completed a sleep/wake cycle.
+  // Capture every kernel ICC transaction emitted by the real standby path;
+  // the command list identifies the EMC interface that must arm autonomous
+  // wake rather than guessing from ShellCore schedule files.
   for (;;) {
     r = check_results(cave, tss, saved, gate[0], gate[1]);
     if (r) {
-      wake_schedule_rc = restore_eap_wake_schedule(&wake_schedule);
-      if (wake_schedule_rc != 0)
-        notifyf("10.60 resumed; EAP wake schedule restore failed (%d)",
-                wake_schedule_rc);
-      if (r == 1)
-        return wake_schedule_rc == 0 ? 0 : -20;
-      return r;
+      if (icc_before_valid)
+        format_icc_since(&icc_before, g_resume_report,
+                         sizeof(g_resume_report));
+      else
+        format_icc_tail(g_resume_report, sizeof(g_resume_report));
+      printf("10.60 standby ICC trace: %s\n", g_resume_report);
+      return r == 1 ? 0 : r;
     }
     sceKernelSleep(1);
   }
@@ -693,8 +652,6 @@ rollback:
   rollback_error |= checked_q(idt + 16, gate[0]);
   rollback_error |= restore_ists(tss, saved);
   rollback_error |= checked_q(cave + CAVE_STATE, 0);
-  if (wake_schedule.installed || wake_schedule.had_original)
-    rollback_error |= restore_eap_wake_schedule(&wake_schedule);
   if (mini_patch_pa)
     rollback_error |= restore_mini_syscore_repeat_suspend(mini_patch_pa);
   if (rollback_error) {
