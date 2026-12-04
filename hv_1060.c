@@ -174,7 +174,7 @@ static int arm_vsh_auto_update_wake(uint64_t delay_seconds,
   update_rc = sceSystemStateMgrVshAutoUpdate();
   if (update_result)
     *update_result = update_rc;
-  printf("10.60 auto-wake: now=%016lx wake=%016lx timer=0x%x wait=0x%x update=0x%x (next_check retained)\n",
+  printf("10.60 auto-wake: now=%016lx wake=%016lx timer=0x%x wait=0x%x update=0x%x (deadline posted)\n",
          now, wake, arm_rc, wait_rc, update_rc);
   if (update_rc != 0) {
     restore_vsh_auto_update_next_check(saved);
@@ -527,7 +527,7 @@ int hv1060_run(void)
   {
     uint64_t wake_tick = 0;
     uint64_t saved_next_check = 0;
-    uint64_t pre_standby_next_check = 0;
+    int restore_rc = -1;
     int timer_rc = -1;
     int wait_rc = -1;
     int update_rc = -1;
@@ -555,32 +555,24 @@ int hv1060_run(void)
     sleep(3);
 
     if (autowake_rc == 0) {
-      int verify_rc = sceRegMgrGetBin(SYSTEM_UPDATE_NEXT_CHECK,
-                                      &pre_standby_next_check,
-                                      sizeof(pre_standby_next_check));
-      printf("10.60 auto-wake: pre-standby next_check rc=0x%x value=%016lx expected=%016lx\n",
-             verify_rc, pre_standby_next_check, wake_tick);
-      if (verify_rc != 0 || pre_standby_next_check != wake_tick)
-        notifyf("10.60 pre-standby next_check changed rc=0x%x value=%016lx expected=%016lx",
-                verify_rc, pre_standby_next_check, wake_tick);
+      restore_rc = restore_vsh_auto_update_next_check(saved_next_check);
+      if (restore_rc != 0) {
+        notifyf("10.60 wake deadline posted but next_check restore failed (0x%x); automatic rest cancelled",
+                restore_rc);
+        r = restore_rc;
+        goto rollback;
+      }
+      printf("10.60 auto-wake: one-shot deadline transferred; next_check restored before standby\n");
     }
 
     r = sceSystemStateMgrEnterStandby();
     if (r != 0)
-      notifyf("10.60 automatic rest request failed (0x%x); next_check remains armed for manual rest",
-              r);
+      notifyf("10.60 automatic rest request failed (0x%x)", r);
 
     for (;;) {
       r = check_results(cave, tss, saved, gate[0], gate[1]);
-      if (r) {
-        if (autowake_rc == 0) {
-          int restore_rc = restore_vsh_auto_update_next_check(saved_next_check);
-          if (restore_rc != 0)
-            notifyf("10.60 resumed but next_check restore failed (0x%x)",
-                    restore_rc);
-        }
+      if (r)
         return r == 1 ? 0 : r;
-      }
       sceKernelSleep(1);
     }
   }

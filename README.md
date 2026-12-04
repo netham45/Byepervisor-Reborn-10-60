@@ -51,18 +51,19 @@ sets it to `sceRtcGetCurrentTick() + 60 seconds`, and calls
 verification-complete flag and posts event `0x01000000`; the carrier waits
 for `sceSystemStateMgrWaitVshAutoUpdateVerifyDone()`, then calls
 `sceSystemStateMgrVshAutoUpdate()` to post the adjacent `0x02000000`
-transition before entering standby. It retains the scheduled registry value
-across standby and restores the original value after resume. The arm report
-includes `autowake=1 timer_rc=0 wait_rc=0 update_rc=0 wake_tick=...` when
-all three state-manager transitions succeeded and the registry value remained
-scheduled.
+transition. After the existing three-second transfer window, it restores the
+original registry value before entering standby. This makes the deadline
+one-shot: leaving an expired `SYSTEM_UPDATE_next_check` value in place caused
+VSH to request rest again immediately after wake. The arm report includes
+`autowake=1 timer_rc=0 wait_rc=0 update_rc=0 wake_tick=...` when all three
+state-manager transitions succeeded.
 
 This remains a hardware-validation path. The reviewed 10.60 kernel, SysCore,
 and mini-SysCore binaries expose no RTC-alarm ioctl and do not consume
-`SYSTEM_UPDATE_next_check`; a successful transition still does not prove that
-the VSH handler transferred the deadline into the always-on EAP/SYSPM wake
-scheduler. If it does not wake, wake manually and the normal resume
-verification path continues.
+`SYSTEM_UPDATE_next_check`; the observed wake establishes that the VSH
+transition transfers enough state to the always-on scheduler. Restoring the
+registry value before standby prevents that expired deadline from being
+consumed again after resume.
 
 The payload must survive rest mode or be relaunched for post-resume cleanup;
 Payload Manager persistence has not been verified. Do not use this on a
