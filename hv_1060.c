@@ -14,8 +14,10 @@
 extern unsigned char break_hv[];
 extern unsigned int break_hv_len;
 extern int send_1060_result(const char *result);
+typedef void *SceKernelEventFlag;
+int sceKernelClearEventFlag(SceKernelEventFlag event, uint64_t mask);
+int sceKernelSetEventFlag(SceKernelEventFlag event, uint64_t bits);
 int sceSystemStateMgrEnterStandby(void);
-int sceSystemStateMgrGetCurrentState(void);
 int sceSystemStateMgrStartVshAutoUpdateTimer(void);
 int sceSystemStateMgrVshAutoUpdate(void);
 int sceSystemStateMgrWaitVshAutoUpdateVerifyDone(void);
@@ -26,9 +28,11 @@ int sceRegMgrSetBin(long key, const void *value, int size);
 #define SYSTEM_UPDATE_NEXT_CHECK 0x02800700L
 #define SCE_RTC_TICKS_PER_SECOND 1000000ULL
 #define AUTO_WAKE_DELAY_SECONDS 60ULL
-#define SYSTEM_STATE_MAIN_ON_STANDBY 500
-#define SYSTEM_STATE_WORKING 1000
 #define SYSTEM_WAKE_TRIGGER_MISC 1U
+#define SYSTEM_SERVICE_STATE_EVENT_OFFSET 0x44288ULL
+#define SYSTEM_SERVICE_REQUEST_EVENT_OFFSET 0x44290ULL
+#define SYSTEM_STATE_REASON_CLEAR_MASK 0xffff0000ffffffffULL
+#define SYSTEM_WAKE_REQUEST_EVENT 0x800ULL
 
 #define NCPU 16
 #define AP_PA 0x3ffff000ULL
@@ -167,22 +171,47 @@ fail:
   return rc;
 }
 
-static int promote_auto_wake_to_working(void)
+static int queue_pre_suspend_wake(void)
 {
-  int state = sceSystemStateMgrGetCurrentState();
-  int rc;
+  Dl_info info;
+  uintptr_t base;
+  SceKernelEventFlag state_event, request_event;
+  int clear_rc, reason_rc, request_rc;
 
-  if (state == SYSTEM_STATE_WORKING)
-    return 0;
-  if (state != SYSTEM_STATE_MAIN_ON_STANDBY) {
-    printf("10.60 auto-wake: unexpected resume state=%d\n", state);
+  memset(&info, 0, sizeof(info));
+  if (!dladdr((const void *)sceSystemStateMgrWakeUp, &info) ||
+      !info.dli_fbase) {
+    printf("10.60 auto-wake: dladdr(SystemStateMgrWakeUp) failed\n");
     return -1;
   }
 
-  rc = sceSystemStateMgrWakeUp(SYSTEM_WAKE_TRIGGER_MISC);
-  printf("10.60 auto-wake: promote state=%d trigger=%u rc=0x%x\n",
-         state, SYSTEM_WAKE_TRIGGER_MISC, rc);
-  return rc;
+  base = (uintptr_t)info.dli_fbase;
+  state_event = *(SceKernelEventFlag *)
+      (base + SYSTEM_SERVICE_STATE_EVENT_OFFSET);
+  request_event = *(SceKernelEventFlag *)
+      (base + SYSTEM_SERVICE_REQUEST_EVENT_OFFSET);
+  if (!state_event || !request_event) {
+    printf("10.60 auto-wake: SystemService event flags are unavailable\n");
+    return -1;
+  }
+
+  /*
+   * The exported WakeUp() refuses to post unless its cached state is already
+   * MAIN_ON_STANDBY. EnterStandby() has posted request 0x400 at this point.
+   * Queue the same reason and request bits WakeUp(MISC) would post, without
+   * changing the cached state, to test whether SysCore defers request 0x800
+   * across the final suspend handoff.
+   */
+  clear_rc = sceKernelClearEventFlag(state_event,
+                                     SYSTEM_STATE_REASON_CLEAR_MASK);
+  reason_rc = clear_rc ? clear_rc :
+      sceKernelSetEventFlag(state_event,
+                            (uint64_t)SYSTEM_WAKE_TRIGGER_MISC << 32);
+  request_rc = reason_rc ? reason_rc :
+      sceKernelSetEventFlag(request_event, SYSTEM_WAKE_REQUEST_EVENT);
+  printf("10.60 auto-wake: prequeue clear=0x%x reason=0x%x request=0x%x\n",
+         clear_rc, reason_rc, request_rc);
+  return request_rc;
 }
 
 
@@ -398,7 +427,7 @@ int hv1060_run(void)
   uint64_t wake_tick = 0, saved_next_check = 0;
   char arm_report[256];
   int autowake_rc = -1, timer_rc = -1, wait_rc = -1, update_rc = -1;
-  int db_ist, r, rollback_error;
+  int prequeue_rc = -1, db_ist, r, rollback_error;
 
   if (kernel_get_fw_version() != 0x10600006 ||
       sceKernelGetMainSocId() != 0x840f80 ||
@@ -547,16 +576,17 @@ int hv1060_run(void)
     notifyf("10.60 automatic rest request failed (0x%x); rolling back hook", r);
     goto rollback;
   }
+  prequeue_rc = queue_pre_suspend_wake();
+  notifyf("10.60 pre-suspend wake request queued: 0x%x", prequeue_rc);
 
   for (;;) {
     r = check_results(cave, tss, saved, gate[0], gate[1]);
     if (r) {
       if (autowake_rc == 0) {
-        int wake_rc = promote_auto_wake_to_working();
         int restore_rc =
             restore_vsh_auto_update_next_check(saved_next_check);
-        notifyf("10.60 auto-wake resume: state promotion=0x%x restore=0x%x",
-                wake_rc, restore_rc);
+        notifyf("10.60 auto-wake resume: prequeue=0x%x restore=0x%x",
+                prequeue_rc, restore_rc);
       }
       return r == 1 ? 0 : r;
     }

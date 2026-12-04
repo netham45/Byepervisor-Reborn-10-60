@@ -40,25 +40,26 @@ to TCP port 9633 immediately after launch for `BYEPERVISOR_1060_ARMED`
 and all 16 IST6 slots were restored. The payload requests rest mode
 automatically three seconds after arming the hook. The arm report is sent
 from a detached helper so the 30-second TCP listener no longer blocks the
-rest transition. With automatic wake armed, the carrier promotes the
-low-power update wake to normal working mode.
+rest transition.
 
-The 10.60 carrier now tests a two-stage automatic-wake path. It sets
+The 10.60 carrier now tests a pre-suspend queued-wake path. It sets
 `SYSTEM_UPDATE_next_check` to 60 seconds in the future and posts the VSH
 auto-update timer and update transitions before requesting standby. Hardware
 testing showed that this deadline wakes the low-power update path, but that
-path immediately returns to standby unless SysCore receives a normal wake
-request.
+path immediately returns to standby.
 
-After the AP resume carrier reports completion, the payload reads the
-SystemStateMgr state. State 500 is `MAIN_ON_STANDBY`; in that state it calls
-`sceSystemStateMgrWakeUp(MISC)`, which posts event `0x800` and requests the
-transition to normal working mode. It then restores the original
-`SYSTEM_UPDATE_next_check` value so the expired deadline cannot trigger
-another update wake. The arm report contains `autowake=1` only when all three
-pre-standby update transitions succeeded. This promotion path still requires
-hardware validation; collect the `10.60 auto-wake resume` notification and
-the `BYEPERVISOR_1060_ARM result` report.
+The local 10.60 `sceSystemStateMgrEnterStandby()` posts request event `0x400`
+and returns before GameOS finishes suspending. Immediately after that call,
+the carrier queues the same reason and request bits that
+`sceSystemStateMgrWakeUp(MISC)` would use: reason `1` in bits 32–47 of the
+state event flag and request event `0x800`. This deliberately bypasses
+WakeUp's `MAIN_ON_STANDBY` guard without falsifying the cached state. The
+experiment determines whether SysCore preserves the queued wake request
+across the final suspend handoff and consumes it when the always-on update
+deadline fires. A `10.60 pre-suspend wake request queued: 0x0` notification
+confirms only that both event-flag writes succeeded; hardware behavior still
+requires validation. On resume, the carrier restores the original
+`SYSTEM_UPDATE_next_check` value.
 
 The payload must survive rest mode or be relaunched for post-resume cleanup;
 Payload Manager persistence has not been verified. Do not use this on a
