@@ -16,8 +16,6 @@ extern unsigned int break_hv_len;
 extern int send_1060_result(const char *result);
 int sceSystemStateMgrEnterStandby(void);
 int sceSystemStateMgrStartVshAutoUpdateTimer(void);
-int sceSystemStateMgrVshAutoUpdate(void);
-int sceSystemStateMgrWaitVshAutoUpdateVerifyDone(void);
 int sceRegMgrGetBin(long key, void *value, int size);
 int sceRegMgrSetBin(long key, const void *value, int size);
 
@@ -81,19 +79,15 @@ static int restore_vsh_auto_update_next_check(uint64_t saved)
 static int arm_vsh_auto_update_wake(uint64_t delay_seconds,
                                     uint64_t *scheduled_tick,
                                     uint64_t *saved_tick,
-                                    int *timer_result,
-                                    int *wait_result,
-                                    int *update_result)
+                                    int *timer_result)
 {
   typedef int (*rtc_get_current_tick_fn)(uint64_t *);
   void *rtc;
   rtc_get_current_tick_fn get_tick;
   uint64_t saved = 0, now = 0, wake, verify = 0;
-  int rc, timer_rc, wait_rc, update_rc;
+  int rc, timer_rc;
 
   *timer_result = -1;
-  *wait_result = -1;
-  *update_result = -1;
 
   rc = sceRegMgrGetBin(SYSTEM_UPDATE_NEXT_CHECK, &saved, sizeof(saved));
   if (rc != 0) {
@@ -134,34 +128,23 @@ static int arm_vsh_auto_update_wake(uint64_t delay_seconds,
     return rc != 0 ? rc : -1;
   }
 
+  /*
+   * StartVshAutoUpdateTimer posts request bit 0x01000000. The separate
+   * VshAutoUpdate export posts immediate-action bit 0x02000000; do not post
+   * that second request when the goal is to leave the timer armed for S3.
+   */
   timer_rc = sceSystemStateMgrStartVshAutoUpdateTimer();
   *timer_result = timer_rc;
   if (timer_rc != 0) {
-    rc = timer_rc;
-    goto fail;
-  }
-  wait_rc = sceSystemStateMgrWaitVshAutoUpdateVerifyDone();
-  *wait_result = wait_rc;
-  if (wait_rc != 0) {
-    rc = wait_rc;
-    goto fail;
-  }
-  update_rc = sceSystemStateMgrVshAutoUpdate();
-  *update_result = update_rc;
-  if (update_rc != 0) {
-    rc = update_rc;
-    goto fail;
+    restore_vsh_auto_update_next_check(saved);
+    return timer_rc;
   }
 
   *scheduled_tick = wake;
   *saved_tick = saved;
-  printf("10.60 auto-wake: deadline=%016lx timer=0x%x wait=0x%x update=0x%x\n",
-         wake, timer_rc, wait_rc, update_rc);
+  printf("10.60 auto-wake: deadline=%016lx start_timer=0x%x\n",
+         wake, timer_rc);
   return 0;
-
-fail:
-  restore_vsh_auto_update_next_check(saved);
-  return rc;
 }
 
 
@@ -477,8 +460,7 @@ int hv1060_run(void)
   uint64_t armed_gate, armed_ist, expected_gate, pivot;
   uint64_t wake_tick = 0, saved_next_check = 0, mini_patch_pa = 0;
   char arm_report[256];
-  int autowake_rc = -1, mini_patch_rc = -1;
-  int timer_rc = -1, wait_rc = -1, update_rc = -1;
+  int autowake_rc = -1, mini_patch_rc = -1, timer_rc = -1;
   int db_ist, r, rollback_error;
 
   if (kernel_get_fw_version() != 0x10600006 ||
@@ -608,16 +590,16 @@ int hv1060_run(void)
   if (mini_patch_rc == 0)
     autowake_rc = arm_vsh_auto_update_wake(AUTO_WAKE_DELAY_SECONDS,
                                             &wake_tick, &saved_next_check,
-                                            &timer_rc, &wait_rc, &update_rc);
+                                            &timer_rc);
   if (mini_patch_rc == 0 && autowake_rc != 0) {
     restore_mini_syscore_repeat_suspend(mini_patch_pa);
     mini_patch_pa = 0;
   }
   snprintf(arm_report, sizeof(arm_report),
-           "BYEPERVISOR_1060_ARMED gate=%016lx ist6=%016lx state=%016lx autowake=%d mini=%x timer=%x wait=%x update=%x tick=%016lx\n",
+           "BYEPERVISOR_1060_ARMED gate=%016lx ist6=%016lx state=%016lx autowake=%d mini=%x start_timer=%x tick=%016lx\n",
            armed_gate, armed_ist, state,
            mini_patch_rc == 0 && autowake_rc == 0, mini_patch_rc, timer_rc,
-           wait_rc, update_rc, wake_tick);
+           wake_tick);
   printf("%s", arm_report);
   send_arm_report_async(arm_report);
   if (mini_patch_rc == 0 && autowake_rc == 0)

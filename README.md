@@ -43,9 +43,12 @@ from a detached helper so the 30-second TCP listener no longer blocks the
 rest transition.
 
 The 10.60 carrier sets `SYSTEM_UPDATE_next_check` to 60 seconds in the
-future and starts the VSH auto-update timer before requesting standby.
-Hardware testing confirmed that this deadline wakes the low-power path, but
-mini-syscore normally sees DIP switch 62 set and immediately repeats suspend.
+future and starts the VSH auto-update timer before requesting standby. It
+does not call `sceSystemStateMgrVshAutoUpdate()`: local 10.60 disassembly
+shows that `StartVshAutoUpdateTimer()` posts request bit `0x01000000`, while
+`VshAutoUpdate()` posts the separate immediate-action bit `0x02000000`.
+The failed version posted both before standby; this version leaves only the
+timer request pending.
 
 The carrier now patches that exact 10.60 mini-syscore decision for one sleep
 cycle. The dumped `/system/sys/mini-syscore.elf` checks DIP switch `0x3e` at
