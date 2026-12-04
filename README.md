@@ -42,19 +42,24 @@ automatically three seconds after arming the hook. The arm report is sent
 from a detached helper so the 30-second TCP listener no longer blocks the
 rest transition.
 
-The 10.60 carrier does not claim to arm an autonomous wake source. Hardware
-testing showed that the motherboard CMOS alarm does not wake the console from
-its PS5 rest state, so the failed CMOS/ACPI experiment was removed rather than
-reporting a false `autowake=1`.
+The opt-in carrier schedules an autonomous wake 60 seconds after launch by
+atomically installing
+`/system_data/eap/rodata/updater/best_update_times.json` before standby. Local
+`SceShellCore` analysis shows that this is the EAP updater's wake schedule:
+`timeList` must be an array of RFC3339 strings, which ShellCore parses with
+`sceRtcParseRFC3339` and compares against `sceRtcGetCurrentTick`. The carrier
+uses one UTC timestamp, calls `fsync`, and enters rest mode only after the
+schedule is durable. Any existing schedule is renamed aside and restored
+immediately after resume; a later launch also recovers a backup left by a
+payload that did not survive resume. Schedule setup failure aborts and rolls
+back the kernel hook instead of leaving the console asleep without an armed
+wake source.
 
-The local 10.60 binaries also rule out the earlier software-timer experiments.
-`sceSystemStateMgrStartVshAutoUpdateTimer()` only changes
-`SceSystemStateMgrStatus` event-flag bits. `SceShellCore` consumes that event
-while the x86 side is running and creates an `AutoUpdateJob`; it does not
-program an ICC alarm. Its `RTC_ALARM0` and `RTC_ALARM1` strings are wake-cause
-decoders, not alarm setters. The kernel standby request carries no deadline.
-An autonomous wake therefore requires the ICC/EMC alarm protocol, which is not
-implemented by this carrier.
+This EAP schedule path replaces the failed motherboard CMOS/ACPI and
+x86 software-timer experiments. The kernel standby request itself carries no
+deadline, and `RTC_ALARM0`/`RTC_ALARM1` in ShellCore are wake-cause decoders,
+not setters. Hardware wake through the EAP schedule still requires validation
+on a retail 10.60 console.
 
 The carrier also patches the exact 10.60 mini-syscore repeat-suspend decision
 for one sleep cycle. The dumped `/system/sys/mini-syscore.elf` checks DIP

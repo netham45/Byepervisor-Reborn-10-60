@@ -6,6 +6,10 @@
 #include <pthread.h>
 #include <unistd.h>
 #include <sys/syscall.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <time.h>
 #include <ps5/kernel.h>
 #include "kdlsym.h"
 #include "khook.h"
@@ -18,6 +22,11 @@ int sceSystemStateMgrEnterStandby(void);
 
 #define MINI_SYSCORE_REPEAT_CHECK_VA 0x401915ULL
 #define MINI_SYSCORE_REPEAT_BRANCH_OFFSET 12U
+#define EAP_WAKE_DELAY_SECONDS 60
+#define EAP_UPDATER_DIR "/system_data/eap/rodata/updater"
+#define EAP_WAKE_PATH EAP_UPDATER_DIR "/best_update_times.json"
+#define EAP_WAKE_TEMP EAP_UPDATER_DIR "/best_update_times.json.byepervisor-new"
+#define EAP_WAKE_BACKUP EAP_UPDATER_DIR "/best_update_times.json.byepervisor-backup"
 
 #define NCPU 16
 #define AP_PA 0x3ffff000ULL
@@ -54,6 +63,140 @@ static void send_arm_report_async(const char *report)
     pthread_detach(thread);
   else
     printf("10.60 could not start async arm-report thread\n");
+}
+
+struct eap_wake_schedule {
+  int installed;
+  int had_original;
+};
+
+static int sync_eap_updater_dir(void)
+{
+  int saved_errno;
+  int fd = open(EAP_UPDATER_DIR, O_RDONLY | O_DIRECTORY);
+
+  if (fd < 0)
+    return -errno;
+  if (fsync(fd) != 0) {
+    saved_errno = errno;
+    close(fd);
+    return -saved_errno;
+  }
+  if (close(fd) != 0)
+    return -errno;
+  return 0;
+}
+
+static int write_all(int fd, const char *data, size_t size)
+{
+  size_t done = 0;
+
+  while (done != size) {
+    ssize_t written = write(fd, data + done, size - done);
+
+    if (written < 0) {
+      if (errno == EINTR)
+        continue;
+      return -errno;
+    }
+    if (written == 0)
+      return -EIO;
+    done += (size_t)written;
+  }
+  return 0;
+}
+
+static int restore_eap_wake_schedule(struct eap_wake_schedule *schedule)
+{
+  int result;
+
+  if (!schedule->installed && !schedule->had_original)
+    return 0;
+  if (schedule->installed &&
+      unlink(EAP_WAKE_PATH) != 0 && errno != ENOENT)
+    return -errno;
+  schedule->installed = 0;
+  if (schedule->had_original &&
+      rename(EAP_WAKE_BACKUP, EAP_WAKE_PATH) != 0)
+    return -errno;
+  schedule->had_original = 0;
+  result = sync_eap_updater_dir();
+  return result;
+}
+
+static int install_eap_wake_schedule(struct eap_wake_schedule *schedule,
+                                     char *timestamp, size_t timestamp_size)
+{
+  char json[96];
+  struct stat st;
+  struct tm utc;
+  time_t wake_time;
+  int fd = -1;
+  int result;
+  int json_size;
+
+  memset(schedule, 0, sizeof(*schedule));
+  if (stat(EAP_WAKE_BACKUP, &st) == 0) {
+    // Recover an official schedule left behind if a prior payload did not
+    // survive resume.
+    if (unlink(EAP_WAKE_PATH) != 0 && errno != ENOENT)
+      return -errno;
+    if (rename(EAP_WAKE_BACKUP, EAP_WAKE_PATH) != 0)
+      return -errno;
+  } else if (errno != ENOENT) {
+    return -errno;
+  }
+  if (unlink(EAP_WAKE_TEMP) != 0 && errno != ENOENT)
+    return -errno;
+
+  wake_time = time(NULL);
+  if (wake_time <= 0 || wake_time > (time_t)(INT64_MAX - EAP_WAKE_DELAY_SECONDS))
+    return -ERANGE;
+  wake_time += EAP_WAKE_DELAY_SECONDS;
+  if (gmtime_r(&wake_time, &utc) == NULL ||
+      strftime(timestamp, timestamp_size, "%Y-%m-%dT%H:%M:%SZ", &utc) == 0)
+    return -EINVAL;
+  json_size = snprintf(json, sizeof(json),
+                       "{\"timeList\":[\"%s\"]}\n", timestamp);
+  if (json_size < 0 || (size_t)json_size >= sizeof(json))
+    return -EOVERFLOW;
+
+  if (stat(EAP_WAKE_PATH, &st) == 0) {
+    if (rename(EAP_WAKE_PATH, EAP_WAKE_BACKUP) != 0)
+      return -errno;
+    schedule->had_original = 1;
+  } else if (errno != ENOENT) {
+    return -errno;
+  }
+
+  fd = open(EAP_WAKE_TEMP, O_WRONLY | O_CREAT | O_EXCL | O_SYNC, 0644);
+  if (fd < 0) {
+    result = -errno;
+    goto fail;
+  }
+  result = write_all(fd, json, (size_t)json_size);
+  if (result == 0 && fsync(fd) != 0)
+    result = -errno;
+  if (close(fd) != 0 && result == 0)
+    result = -errno;
+  fd = -1;
+  if (result != 0)
+    goto fail;
+  if (rename(EAP_WAKE_TEMP, EAP_WAKE_PATH) != 0) {
+    result = -errno;
+    goto fail;
+  }
+  schedule->installed = 1;
+  result = sync_eap_updater_dir();
+  if (result == 0)
+    return 0;
+
+fail:
+  if (fd >= 0)
+    close(fd);
+  unlink(EAP_WAKE_TEMP);
+  restore_eap_wake_schedule(schedule);
+  return result;
 }
 
 
@@ -370,8 +513,10 @@ int hv1060_run(void)
   uint8_t chain_buf[0x800], source[0x800] = {0};
   uint64_t armed_gate, armed_ist, expected_gate, pivot;
   uint64_t mini_patch_pa = 0;
-  char arm_report[256];
+  struct eap_wake_schedule wake_schedule = {0};
+  char arm_report[256], wake_timestamp[32];
   int mini_patch_rc = -1;
+  int wake_schedule_rc = -1;
   int db_ist, r, rollback_error;
 
   if (kernel_get_fw_version() != 0x10600006 ||
@@ -502,19 +647,33 @@ int hv1060_run(void)
     }
     return -16;
   }
+  wake_schedule_rc = install_eap_wake_schedule(
+      &wake_schedule, wake_timestamp, sizeof(wake_timestamp));
+  if (wake_schedule_rc != 0) {
+    notifyf("10.60 EAP wake setup failed (%d); rolling back hook",
+            wake_schedule_rc);
+    r = -19;
+    goto rollback;
+  }
   snprintf(arm_report, sizeof(arm_report),
-           "BYEPERVISOR_1060_ARMED gate=%016lx ist6=%016lx state=%016lx mini=%x\n",
-           armed_gate, armed_ist, state, mini_patch_rc);
+           "BYEPERVISOR_1060_ARMED gate=%016lx ist6=%016lx state=%016lx mini=%x wake=%s\n",
+           armed_gate, armed_ist, state, mini_patch_rc, wake_timestamp);
   printf("%s", arm_report);
   send_arm_report_async(arm_report);
-  notifyf("Byepervisor 10.60 armed; rest in 3 seconds");
+  notifyf("Byepervisor 10.60 armed; rest in 3 seconds, EAP wake at %s",
+          wake_timestamp);
 
   sleep(3);
   r = sceSystemStateMgrEnterStandby();
   if (r != 0) {
+    restore_eap_wake_schedule(&wake_schedule);
     notifyf("10.60 automatic rest request failed (0x%x); rolling back hook", r);
     goto rollback;
   }
+  wake_schedule_rc = restore_eap_wake_schedule(&wake_schedule);
+  if (wake_schedule_rc != 0)
+    notifyf("10.60 resumed; EAP wake schedule restore failed (%d)",
+            wake_schedule_rc);
 
   for (;;) {
     r = check_results(cave, tss, saved, gate[0], gate[1]);
@@ -530,6 +689,8 @@ rollback:
   rollback_error |= checked_q(idt + 16, gate[0]);
   rollback_error |= restore_ists(tss, saved);
   rollback_error |= checked_q(cave + CAVE_STATE, 0);
+  if (wake_schedule.installed || wake_schedule.had_original)
+    rollback_error |= restore_eap_wake_schedule(&wake_schedule);
   if (mini_patch_pa)
     rollback_error |= restore_mini_syscore_repeat_suspend(mini_patch_pa);
   if (rollback_error) {
