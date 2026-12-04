@@ -42,19 +42,19 @@ automatically three seconds after arming the hook. The arm report is sent
 from a detached helper so the 30-second TCP listener no longer blocks the
 rest transition.
 
-The 10.60 carrier programs the motherboard RTC alarm directly before
-standby. The earlier `SYSTEM_UPDATE_next_check` and
-`sceSystemStateMgrStartVshAutoUpdateTimer()` experiments only posted VSH
-service requests; successful return values did not arm a hardware wake
-source, and hardware testing confirmed that the console stayed asleep.
+The 10.60 carrier does not claim to arm an autonomous wake source. Hardware
+testing showed that the motherboard CMOS alarm does not wake the console from
+its PS5 rest state, so the failed CMOS/ACPI experiment was removed rather than
+reporting a false `autowake=1`.
 
-The carrier resolves the live process's verified `getuid` syscall entry and
-uses the existing one-shot kernel hook to call the 10.60 kernel's
-`AcpiOsReadPort`, `AcpiOsWritePort`, and `AcpiEnableEvent` implementations.
-It reads the CMOS format and current time, writes an exact alarm 60 seconds
-ahead, enables the RTC alarm interrupt and ACPI RTC fixed event, then installs
-the normal S3 exploit hook. The original RTC status register is restored
-after resume.
+The local 10.60 binaries also rule out the earlier software-timer experiments.
+`sceSystemStateMgrStartVshAutoUpdateTimer()` only changes
+`SceSystemStateMgrStatus` event-flag bits. `SceShellCore` consumes that event
+while the x86 side is running and creates an `AutoUpdateJob`; it does not
+program an ICC alarm. Its `RTC_ALARM0` and `RTC_ALARM1` strings are wake-cause
+decoders, not alarm setters. The kernel standby request carries no deadline.
+An autonomous wake therefore requires the ICC/EMC alarm protocol, which is not
+implemented by this carrier.
 
 The carrier also patches the exact 10.60 mini-syscore repeat-suspend decision
 for one sleep cycle. The dumped `/system/sys/mini-syscore.elf` checks DIP
@@ -63,7 +63,7 @@ switch `0x3e` at `0x401915`; a nonzero result reaches
 standby, the carrier targets mini-syscore's boot process (PID 1), validates
 its full instruction signature, and changes only the conditional branch at
 `0x401921` from `JZ` to `JMP`. It restores that byte after resume. Any
-process, mapping, signature, RTC, or ACPI mismatch aborts before standby.
+process or mapping signature mismatch aborts before standby.
 
 The payload must survive rest mode or be relaunched for post-resume cleanup;
 Payload Manager persistence has not been verified. Do not use this on a
