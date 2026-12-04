@@ -42,26 +42,23 @@ automatically three seconds after arming the hook. The arm report is sent
 from a detached helper so the 30-second TCP listener no longer blocks the
 rest transition.
 
-The opt-in carrier schedules an autonomous wake 60 seconds after launch by
-atomically installing
-`/system_data/eap/rodata/updater/best_update_times.json` before standby. Local
-`SceShellCore` analysis shows that this is the EAP updater's wake schedule:
-`timeList` must be an array of RFC3339 strings, which ShellCore parses with
-`sceRtcParseRFC3339` and compares against `sceRtcGetCurrentTick`. The carrier
-uses one UTC timestamp, calls `fsync`, and enters rest mode only after the
-schedule is durable. Because `sceSystemStateMgrEnterStandby()` only queues the
-transition, the schedule stays installed until the AP writes its post-resume
-completion marker; return from the standby request is not treated as proof that
-sleep occurred. Any existing schedule is then restored, and a later launch
-also recovers a backup left by a payload that did not survive resume. Schedule
-setup failure aborts and rolls back the kernel hook instead of leaving the
-console asleep without an armed wake source.
+The autonomous-wake experiment is currently a reverse-engineering build, not
+a working wake implementation. Testing disproved the earlier
+`best_update_times.json` hypothesis: ShellCore reads that file while the main
+SoC is already awake, and installing a timestamp did not arm a wake source.
+Kernel ICC tracing was also removed because the normal standby path hands an
+encrypted EAP kernel plus a FAT image to the EAP through FCRAM; the wake alarm
+is therefore set inside EAP, not by a GameOS ICC command.
 
-This EAP schedule path replaces the failed motherboard CMOS/ACPI and
-x86 software-timer experiments. The kernel standby request itself carries no
-deadline, and `RTC_ALARM0`/`RTC_ALARM1` in ShellCore are wake-cause decoders,
-not setters. Hardware wake through the EAP schedule still requires validation
-on a retail 10.60 console.
+After a manual wake, this build dumps the two live EAP FCRAM regions to
+`/data/eap_kernel_fcram.bin` (16 MiB) and
+`/data/eap_data_fcram.bin` (32 MiB). It obtains the addresses from
+`hw.fcram.eap_layout` and temporarily replaces that sysctl's 10.60 handler so
+the kernel's VSC DRAM read runs in a sleepable syscall thread. The original
+handler and OID argument are restored before the result is reported. These
+dumps are intended to recover the decrypted runtime corresponding to
+`/system/eap/system/SceEapCore.ebin`; they are the next input needed to locate
+the EAP alarm setup rather than guessing another GameOS timer.
 
 The carrier also patches the exact 10.60 mini-syscore repeat-suspend decision
 for one sleep cycle. The dumped `/system/sys/mini-syscore.elf` checks DIP

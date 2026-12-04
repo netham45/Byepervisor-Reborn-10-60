@@ -385,7 +385,7 @@ static int run_1060_carrier(void)
   const char *detail = hv1060_result_detail();
   char message[640];
   snprintf(message, sizeof(message), "BYEPERVISOR_1060_ARM result=%d %s\n",
-           result, detail[0] ? detail : "icc=unavailable");
+           result, detail[0] ? detail : "eapdump=not-run");
   printf("%s", message);
   if (send_1060_result(message) != 0)
     printf("10.60 result listener was not collected\n");

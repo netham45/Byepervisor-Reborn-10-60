@@ -3,9 +3,11 @@
 #include <stdio.h>
 #include <string.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <pthread.h>
 #include <unistd.h>
 #include <sys/syscall.h>
+#include <sys/sysctl.h>
 #include <ps5/kernel.h>
 #include "kdlsym.h"
 #include "khook.h"
@@ -13,6 +15,8 @@
 #include "util.h"
 extern unsigned char break_hv[];
 extern unsigned int break_hv_len;
+extern unsigned char eap_dump_handler_start[];
+extern unsigned char eap_dump_handler_end[];
 extern int send_1060_result(const char *result);
 int sceSystemStateMgrEnterStandby(void);
 
@@ -34,9 +38,18 @@ int sceSystemStateMgrEnterStandby(void);
 #define MARK_DONE 0x444f4e452d415031ULL
 #define CHAIN_MARK 0x434841494e2d3031ULL
 #define TSS_SLOT(base, cpu) ((base) + (uint64_t)(cpu) * 0x68 + 0x4c)
-#define ICC_TRACE_RING_OFFSET 0x3a573c0ULL
-#define ICC_TRACE_INDEX_OFFSET 0x3a575c0ULL
-#define ICC_TRACE_CAPACITY 32U
+#define EAP_LAYOUT_OID_OFFSET 0x2bdb100ULL
+#define EAP_LAYOUT_ARG2_OFFSET (EAP_LAYOUT_OID_OFFSET + 0x20ULL)
+#define EAP_LAYOUT_HANDLER_OFFSET 0xd84320ULL
+#define EAP_LAYOUT_HANDLER_SIZE 0x8dU
+#define EAP_MALLOC_OFFSET 0xc04a50ULL
+#define EAP_FREE_OFFSET 0xc04cf0ULL
+#define EAP_MALLOC_TYPE_OFFSET 0x2bdb030ULL
+#define EAP_VSC_READ_OFFSET 0x4e5b50ULL
+#define EAP_SYSCTL_OPAQUE_OFFSET 0x67de50ULL
+#define EAP_DUMP_CHUNK 0x10000U
+#define EAP_KERNEL_SIZE 0x1000000U
+#define EAP_DATA_SIZE 0x2000000U
 
 
 static char g_arm_report[512];
@@ -200,100 +213,120 @@ static int checked_q(uint64_t va, uint64_t value)
   return writeq(va, value) || readq(va, &actual) || actual != value ? -1 : 0;
 }
 
-struct __attribute__((packed)) icc_trace_entry {
-  uint8_t marker;
-  uint8_t service;
-  uint16_t command;
-  uint16_t size;
-  uint16_t status;
-  uint64_t timestamp;
-};
-
-struct icc_trace_snapshot {
-  uint32_t next;
-  struct icc_trace_entry entries[ICC_TRACE_CAPACITY];
-};
-
-_Static_assert(sizeof(struct icc_trace_entry) == 16,
-               "ICC trace entry layout changed");
-
-static int snapshot_icc_trace(struct icc_trace_snapshot *snapshot)
+static int patch_eap_handler(uint8_t *handler, size_t handler_size,
+                             uint64_t handler_address)
 {
-  uint32_t before, after;
+  static const struct {
+    uint32_t marker;
+    uint64_t target;
+  } patches[] = {
+    {0x11111111U, EAP_MALLOC_OFFSET},
+    {0x22222222U, EAP_VSC_READ_OFFSET},
+    {0x33333333U, EAP_SYSCTL_OPAQUE_OFFSET},
+    {0x44444444U, EAP_FREE_OFFSET},
+    {0x55555555U, EAP_MALLOC_TYPE_OFFSET},
+    {0x66666666U, EAP_MALLOC_TYPE_OFFSET},
+  };
 
-  for (int attempt = 0; attempt < 3; ++attempt) {
-    if (readk(ktext(ICC_TRACE_INDEX_OFFSET), &before, sizeof(before)) ||
-        readk(ktext(ICC_TRACE_RING_OFFSET), snapshot->entries,
-              sizeof(snapshot->entries)) ||
-        readk(ktext(ICC_TRACE_INDEX_OFFSET), &after, sizeof(after)))
+  for (size_t patch = 0; patch < sizeof(patches) / sizeof(patches[0]);
+       ++patch) {
+    unsigned matches = 0;
+    for (size_t offset = 0; offset + sizeof(uint32_t) <= handler_size;
+         ++offset) {
+      uint32_t value;
+      int64_t displacement;
+      int32_t relative;
+
+      memcpy(&value, handler + offset, sizeof(value));
+      if (value != patches[patch].marker)
+        continue;
+      displacement = (int64_t)ktext(patches[patch].target) -
+                     (int64_t)(handler_address + offset + sizeof(uint32_t));
+      relative = (int32_t)displacement;
+      if ((int64_t)relative != displacement)
+        return -1;
+      memcpy(handler + offset, &relative, sizeof(relative));
+      ++matches;
+    }
+    if (matches != 1)
       return -1;
-    if (before == after && before < ICC_TRACE_CAPACITY) {
-      snapshot->next = before;
-      return 0;
-    }
   }
-  return -1;
+  return 0;
 }
 
-static void format_icc_trace(const struct icc_trace_snapshot *snapshot,
-                             uint32_t start, uint32_t count,
-                             char *output, size_t output_size)
+static int dump_eap_region(const char *path, uint32_t address, uint32_t size)
 {
-  size_t used = 0;
-  unsigned emitted = 0;
+  uint8_t *buffer = malloc(EAP_DUMP_CHUNK);
+  FILE *output = NULL;
+  int result = -1;
 
-  if (output_size == 0)
-    return;
-  used = (size_t)snprintf(output, output_size, "icc=");
-  for (uint32_t i = 0; i < count && used < output_size; ++i) {
-    const struct icc_trace_entry *entry =
-        &snapshot->entries[(start + i) & (ICC_TRACE_CAPACITY - 1)];
-    int written;
+  if (!buffer || (size % EAP_DUMP_CHUNK) != 0)
+    goto out;
+  output = fopen(path, "wb");
+  if (!output)
+    goto out;
+  for (uint32_t offset = 0; offset < size; offset += EAP_DUMP_CHUNK) {
+    size_t output_size = EAP_DUMP_CHUNK;
+    uint64_t source = (uint64_t)address + offset;
 
-    if (entry->marker == 0)
-      continue;
-    written = snprintf(output + used, output_size - used,
-                       "%s%02x/%02x/%04x/%04x/%04x",
-                       emitted++ ? "," : "", entry->marker, entry->service,
-                       entry->command, entry->size, entry->status);
-    if (written < 0)
-      break;
-    if ((size_t)written >= output_size - used) {
-      used = output_size;
-      break;
-    }
-    used += (size_t)written;
+    if (checked_q(ktext(EAP_LAYOUT_ARG2_OFFSET), source) ||
+        sysctlbyname("hw.fcram.eap_layout", buffer, &output_size, NULL, 0) ||
+        output_size != EAP_DUMP_CHUNK ||
+        fwrite(buffer, 1, EAP_DUMP_CHUNK, output) != EAP_DUMP_CHUNK)
+      goto out;
   }
-  if (emitted == 0)
-    snprintf(output, output_size, "icc=none");
+  if (fflush(output) || fsync(fileno(output)))
+    goto out;
+  result = 0;
+out:
+  if (output)
+    fclose(output);
+  free(buffer);
+  return result;
 }
 
-static void format_icc_tail(char *output, size_t output_size)
+static int dump_eap_fcram(void)
 {
-  struct icc_trace_snapshot snapshot;
+  uint32_t layout[4];
+  size_t layout_size = sizeof(layout);
+  uint8_t original[EAP_LAYOUT_HANDLER_SIZE];
+  uint8_t replacement[EAP_LAYOUT_HANDLER_SIZE] = {0};
+  uint64_t original_arg2;
+  uint64_t handler_address = ktext(EAP_LAYOUT_HANDLER_OFFSET);
+  size_t replacement_size =
+      (size_t)(eap_dump_handler_end - eap_dump_handler_start);
+  int kernel_result = -1, data_result = -1, restore_result;
 
-  if (snapshot_icc_trace(&snapshot) != 0) {
-    snprintf(output, output_size, "icc=read-error");
-    return;
+  if (sysctlbyname("hw.fcram.eap_layout", layout, &layout_size, NULL, 0) ||
+      layout_size != sizeof(layout) ||
+      layout[1] != EAP_KERNEL_SIZE || layout[3] != EAP_DATA_SIZE ||
+      (layout[0] & 0x1ffU) || (layout[2] & 0x1ffU) ||
+      replacement_size > sizeof(replacement) ||
+      readk(handler_address, original, sizeof(original)) ||
+      readq(ktext(EAP_LAYOUT_ARG2_OFFSET), &original_arg2))
+    return -1;
+  memcpy(replacement, eap_dump_handler_start, replacement_size);
+  if (patch_eap_handler(replacement, replacement_size, handler_address))
+    return -1;
+  if (checked_write(handler_address, replacement, replacement_size)) {
+    (void)checked_write(handler_address, original, sizeof(original));
+    return -1;
   }
-  format_icc_trace(&snapshot,
-                   (snapshot.next - 8U) & (ICC_TRACE_CAPACITY - 1), 8,
-                   output, output_size);
+
+  kernel_result =
+      dump_eap_region("/data/eap_kernel_fcram.bin", layout[0], layout[1]);
+  data_result =
+      dump_eap_region("/data/eap_data_fcram.bin", layout[2], layout[3]);
+
+  restore_result = checked_write(handler_address, original, sizeof(original));
+  restore_result |= checked_q(ktext(EAP_LAYOUT_ARG2_OFFSET), original_arg2);
+  snprintf(g_resume_report, sizeof(g_resume_report),
+           "eapdump=%d/%d restore=%d layout=%08x+%08x,%08x+%08x",
+           kernel_result, data_result, restore_result,
+           layout[0], layout[1], layout[2], layout[3]);
+  return kernel_result || data_result || restore_result ? -1 : 0;
 }
 
-static void format_icc_since(const struct icc_trace_snapshot *before,
-                             char *output, size_t output_size)
-{
-  struct icc_trace_snapshot after;
-  uint32_t count;
-
-  if (snapshot_icc_trace(&after) != 0) {
-    snprintf(output, output_size, "icc=read-error");
-    return;
-  }
-  count = (after.next - before->next) & (ICC_TRACE_CAPACITY - 1);
-  format_icc_trace(&after, before->next, count, output, output_size);
-}
 
 
 // Walk the live kernel CR3 directly: the SDK's 13.x recursive-map globals
@@ -476,10 +509,8 @@ int hv1060_run(void)
   uint8_t chain_buf[0x800], source[0x800] = {0};
   uint64_t armed_gate, armed_ist, expected_gate, pivot;
   uint64_t mini_patch_pa = 0;
-  struct icc_trace_snapshot icc_before;
-  char arm_report[512], icc_tail[224];
+  char arm_report[512];
   int mini_patch_rc = -1;
-  int icc_before_valid = 0;
   int db_ist, r, rollback_error;
 
   if (kernel_get_fw_version() != 0x10600006 ||
@@ -515,7 +546,8 @@ int hv1060_run(void)
     for (;;) {
       r = check_results(cave, tss, saved, gate[0], gate[1]);
       if (r) {
-        format_icc_tail(g_resume_report, sizeof(g_resume_report));
+        if (r == 1)
+          (void)dump_eap_fcram();
         return r == 1 ? 0 : r;
       }
       sceKernelSleep(1);
@@ -613,14 +645,12 @@ int hv1060_run(void)
     }
     return -16;
   }
-  icc_before_valid = snapshot_icc_trace(&icc_before) == 0;
-  format_icc_tail(icc_tail, sizeof(icc_tail));
   snprintf(arm_report, sizeof(arm_report),
-           "BYEPERVISOR_1060_ARMED gate=%016lx ist6=%016lx state=%016lx mini=%x %s\n",
-           armed_gate, armed_ist, state, mini_patch_rc, icc_tail);
+           "BYEPERVISOR_1060_ARMED gate=%016lx ist6=%016lx state=%016lx mini=%x\n",
+           armed_gate, armed_ist, state, mini_patch_rc);
   printf("%s", arm_report);
   send_arm_report_async(arm_report);
-  notifyf("Byepervisor 10.60 armed; rest in 3 seconds; tracing ICC handoff");
+  notifyf("Byepervisor 10.60 armed; rest in 3 seconds");
 
   sleep(3);
   r = sceSystemStateMgrEnterStandby();
@@ -629,18 +659,13 @@ int hv1060_run(void)
     goto rollback;
   }
   // EnterStandby queues the transition and returns before physical suspend.
-  // Capture every kernel ICC transaction emitted by the real standby path;
-  // the command list identifies the EMC interface that must arm autonomous
-  // wake rather than guessing from ShellCore schedule files.
   for (;;) {
     r = check_results(cave, tss, saved, gate[0], gate[1]);
     if (r) {
-      if (icc_before_valid)
-        format_icc_since(&icc_before, g_resume_report,
-                         sizeof(g_resume_report));
-      else
-        format_icc_tail(g_resume_report, sizeof(g_resume_report));
-      printf("10.60 standby ICC trace: %s\n", g_resume_report);
+      if (r == 1)
+        (void)dump_eap_fcram();
+      printf("10.60 EAP FCRAM dump: %s\n",
+             g_resume_report[0] ? g_resume_report : "eapdump=not-run");
       return r == 1 ? 0 : r;
     }
     sceKernelSleep(1);
