@@ -693,11 +693,12 @@ int hv1060_run(void)
   autowake_rc = arm_hardware_rtc_wake(cave, idt, tss,
                                        AUTO_WAKE_DELAY_SECONDS,
                                        &saved_rtc);
-  if (autowake_rc != 0) {
-    r = -19;
-    goto rollback;
+  if (autowake_rc == 0) {
+    rtc_armed = 1;
+  } else {
+    notifyf("10.60 RTC wake setup failed (0x%x); exploit hook will still arm",
+            autowake_rc);
   }
-  rtc_armed = 1;
   r = kh_install(&hook, &chain);
   if (r) {
     r = -12;
@@ -730,8 +731,11 @@ int hv1060_run(void)
            autowake_rc);
   printf("%s", arm_report);
   send_arm_report_async(arm_report);
-  notifyf("Byepervisor 10.60 armed; hardware RTC wake in %us; rest in 3 seconds",
-          AUTO_WAKE_DELAY_SECONDS);
+  if (rtc_armed)
+    notifyf("Byepervisor 10.60 armed; hardware RTC wake in %us; rest in 3 seconds",
+            AUTO_WAKE_DELAY_SECONDS);
+  else
+    notifyf("Byepervisor 10.60 armed; RTC wake unavailable; rest in 3 seconds");
 
   sleep(3);
   r = sceSystemStateMgrEnterStandby();
