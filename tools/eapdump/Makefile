@@ -3,7 +3,7 @@ PS5_PAYLOAD_SDK ?= /home/netham45/lkl-dumpimpl-recorder/.sdk/
 include $(PS5_PAYLOAD_SDK)/toolchain/prospero.mk
 
 ELF := eapdump.elf
-CFLAGS := -Wall -Werror -g
+CFLAGS := -Wall -Werror -g -I../../include
 
 all: $(ELF)
 

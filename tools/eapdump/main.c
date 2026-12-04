@@ -1,4 +1,5 @@
 #include <stdint.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -6,6 +7,8 @@
 #include <sys/sysctl.h>
 
 #include <ps5/kernel.h>
+
+#include "util.h"
 
 #define FW_1060_RETAIL 0x10600006U
 #define SOC_REGULAR 0x840f80
@@ -26,6 +29,32 @@
 extern unsigned char eap_dump_handler_start[];
 extern unsigned char eap_dump_handler_end[];
 int sceKernelGetMainSocId(void);
+
+static FILE *g_log;
+
+static void report(int toast, const char *format, ...)
+{
+  char message[512];
+  va_list args;
+
+  va_start(args, format);
+  vsnprintf(message, sizeof(message), format, args);
+  va_end(args);
+  printf("%s\n", message);
+  if (!g_log)
+    g_log = fopen("/data/eapdump.log", "a");
+  if (g_log) {
+    fprintf(g_log, "%s\n", message);
+    fflush(g_log);
+    fsync(fileno(g_log));
+  }
+  if (toast) {
+    notify_request_t request;
+    memset(&request, 0, sizeof(request));
+    snprintf(request.message, sizeof(request.message), "%s", message);
+    sceKernelSendNotificationRequest(0, &request, sizeof(request), 0);
+  }
+}
 
 static uint64_t kaddr(uint64_t offset)
 {
@@ -105,24 +134,38 @@ static int dump_region(const char *path, uint32_t address, uint32_t size)
   FILE *output = NULL;
   int result = -1;
 
-  if (!buffer || (size % EAP_DUMP_CHUNK) != 0)
+  if (!buffer || (size % EAP_DUMP_CHUNK) != 0) {
+    report(0, "eapdump: invalid buffer or region size for %s", path);
     goto out;
+  }
   output = fopen(path, "wb");
-  if (!output)
+  if (!output) {
+    report(0, "eapdump: cannot open %s", path);
     goto out;
+  }
+  report(0, "eapdump: reading %s from 0x%08x (%u MiB)",
+         path, address, size >> 20);
 
   for (uint32_t offset = 0; offset < size; offset += EAP_DUMP_CHUNK) {
     uint64_t source = (uint64_t)address + offset;
     size_t output_size = EAP_DUMP_CHUNK;
 
-    if (checked_write(kaddr(EAP_LAYOUT_ARG2_OFFSET), &source, sizeof(source)) ||
-        sysctlbyname("hw.fcram.eap_layout", buffer, &output_size, NULL, 0) ||
-        output_size != EAP_DUMP_CHUNK ||
-        fwrite(buffer, 1, EAP_DUMP_CHUNK, output) != EAP_DUMP_CHUNK)
+    int write_result =
+        checked_write(kaddr(EAP_LAYOUT_ARG2_OFFSET), &source, sizeof(source));
+    int sysctl_result = write_result ? -1 :
+        sysctlbyname("hw.fcram.eap_layout", buffer, &output_size, NULL, 0);
+
+    if (write_result || sysctl_result || output_size != EAP_DUMP_CHUNK ||
+        fwrite(buffer, 1, EAP_DUMP_CHUNK, output) != EAP_DUMP_CHUNK) {
+      report(0, "eapdump: read failed at 0x%08lx write=%d sysctl=%d size=0x%lx",
+             source, write_result, sysctl_result, output_size);
       goto out;
+    }
   }
-  if (fflush(output) || fsync(fileno(output)))
+  if (fflush(output) || fsync(fileno(output))) {
+    report(0, "eapdump: flush failed for %s", path);
     goto out;
+  }
   result = 0;
 out:
   if (output)
@@ -150,41 +193,49 @@ int main(void)
   int patch_attempted = 0;
   int result = 1;
 
+  unlink("/data/eapdump.log");
+  report(1, "eapdump: started (standalone; resume payload untouched)");
+  report(0, "eapdump: fw=0x%08x soc=0x%x",
+         kernel_get_fw_version(), sceKernelGetMainSocId());
+
   if (kernel_get_fw_version() != FW_1060_RETAIL ||
       sceKernelGetMainSocId() != SOC_REGULAR) {
-    printf("eapdump: unsupported firmware or model\n");
+    report(1, "eapdump: unsupported firmware or model");
     return 1;
   }
   if (sysctlbyname("hw.fcram.eap_layout", layout, &layout_size, NULL, 0) ||
       layout_size != sizeof(layout) ||
       layout[1] != EAP_KERNEL_SIZE || layout[3] != EAP_DATA_SIZE ||
       (layout[0] & 0x1ffU) || (layout[2] & 0x1ffU)) {
-    printf("eapdump: invalid EAP layout\n");
+    report(1, "eapdump: invalid EAP layout");
     return 1;
   }
+  report(0, "eapdump: layout=%08x+%08x,%08x+%08x",
+         layout[0], layout[1], layout[2], layout[3]);
   if (replacement_size > sizeof(replacement) ||
       read_kernel(handler_address, original, sizeof(original)) ||
       memcmp(original, expected_handler_prefix, sizeof(expected_handler_prefix)) ||
       read_kernel(kaddr(EAP_LAYOUT_ARG2_OFFSET), &original_arg2,
                   sizeof(original_arg2))) {
-    printf("eapdump: kernel signature mismatch\n");
+    report(1, "eapdump: kernel signature mismatch");
     return 1;
   }
 
   memcpy(replacement, eap_dump_handler_start, replacement_size);
   if (prepare_handler(replacement, replacement_size, handler_address)) {
-    printf("eapdump: embedded handler is invalid\n");
+    report(1, "eapdump: embedded handler is invalid");
     return 1;
   }
 
   patch_attempted = 1;
+  report(0, "eapdump: installing temporary VSC reader");
   if (checked_write(handler_address, replacement, replacement_size)) {
-    printf("eapdump: could not install temporary handler\n");
+    report(1, "eapdump: could not install temporary handler");
     goto restore;
   }
   if (dump_region("/data/eap_kernel_fcram.bin", layout[0], layout[1]) ||
       dump_region("/data/eap_data_fcram.bin", layout[2], layout[3])) {
-    printf("eapdump: VSC read failed\n");
+    report(1, "eapdump: VSC read failed; see /data/eapdump.log");
     goto restore;
   }
   result = 0;
@@ -194,10 +245,10 @@ restore:
       (checked_write(handler_address, original, sizeof(original)) ||
        checked_write(kaddr(EAP_LAYOUT_ARG2_OFFSET), &original_arg2,
                      sizeof(original_arg2)))) {
-    printf("eapdump: FATAL: kernel restoration failed; reboot required\n");
+    report(1, "eapdump: FATAL: kernel restoration failed; reboot required");
     return 2;
   }
   if (result == 0)
-    printf("eapdump: wrote /data/eap_kernel_fcram.bin and /data/eap_data_fcram.bin\n");
+    report(1, "eapdump: complete; two files written under /data");
   return result;
 }
