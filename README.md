@@ -50,15 +50,10 @@ Kernel ICC tracing was also removed because the normal standby path hands an
 encrypted EAP kernel plus a FAT image to the EAP through FCRAM; the wake alarm
 is therefore set inside EAP, not by a GameOS ICC command.
 
-After a manual wake, this build dumps the two live EAP FCRAM regions to
-`/data/eap_kernel_fcram.bin` (16 MiB) and
-`/data/eap_data_fcram.bin` (32 MiB). It obtains the addresses from
-`hw.fcram.eap_layout` and temporarily replaces that sysctl's 10.60 handler so
-the kernel's VSC DRAM read runs in a sleepable syscall thread. The original
-handler and OID argument are restored before the result is reported. These
-dumps are intended to recover the decrypted runtime corresponding to
-`/system/eap/system/SceEapCore.ebin`; they are the next input needed to locate
-the EAP alarm setup rather than guessing another GameOS timer.
+`SceEapCore.ebin` is encrypted and cannot be reviewed as an executable
+directly. A live EAP-memory extraction is still required, but it must not run
+inside the carrier's resume path: touching the VSC/FCRAM controller before
+resume has fully settled can prevent a clean return from rest mode.
 
 The carrier also patches the exact 10.60 mini-syscore repeat-suspend decision
 for one sleep cycle. The dumped `/system/sys/mini-syscore.elf` checks DIP

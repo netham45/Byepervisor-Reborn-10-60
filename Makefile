@@ -36,8 +36,8 @@ all: $(ELF)
 $(PAYLOAD_HDR): $(PAYLOAD_DIR)/break_hv.c $(PAYLOAD_DIR)/entry.S $(PAYLOAD_DIR)/link.ld
 	sh $(PAYLOAD_DIR)/build.sh
 
-$(ELF): $(PAYLOAD_HDR) main.c kdlsym.c khook.c paging.c util.c hv_1060.c eap_dump_handler.S
-	$(CC) $(CFLAGS) -o $@ $(filter %.c %.S,$^) $(LDLIBS)
+$(ELF): $(PAYLOAD_HDR) main.c kdlsym.c khook.c paging.c util.c hv_1060.c
+	$(CC) $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
 
 clean:
 	rm -f $(ELF)

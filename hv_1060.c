@@ -3,11 +3,9 @@
 #include <stdio.h>
 #include <string.h>
 #include <stdint.h>
-#include <stdlib.h>
 #include <pthread.h>
 #include <unistd.h>
 #include <sys/syscall.h>
-#include <sys/sysctl.h>
 #include <ps5/kernel.h>
 #include "kdlsym.h"
 #include "khook.h"
@@ -15,8 +13,6 @@
 #include "util.h"
 extern unsigned char break_hv[];
 extern unsigned int break_hv_len;
-extern unsigned char eap_dump_handler_start[];
-extern unsigned char eap_dump_handler_end[];
 extern int send_1060_result(const char *result);
 int sceSystemStateMgrEnterStandby(void);
 
@@ -38,18 +34,6 @@ int sceSystemStateMgrEnterStandby(void);
 #define MARK_DONE 0x444f4e452d415031ULL
 #define CHAIN_MARK 0x434841494e2d3031ULL
 #define TSS_SLOT(base, cpu) ((base) + (uint64_t)(cpu) * 0x68 + 0x4c)
-#define EAP_LAYOUT_OID_OFFSET 0x2bdb100ULL
-#define EAP_LAYOUT_ARG2_OFFSET (EAP_LAYOUT_OID_OFFSET + 0x20ULL)
-#define EAP_LAYOUT_HANDLER_OFFSET 0xd84320ULL
-#define EAP_LAYOUT_HANDLER_SIZE 0x8dU
-#define EAP_MALLOC_OFFSET 0xc04a50ULL
-#define EAP_FREE_OFFSET 0xc04cf0ULL
-#define EAP_MALLOC_TYPE_OFFSET 0x2bdb030ULL
-#define EAP_VSC_READ_OFFSET 0x4e5b50ULL
-#define EAP_SYSCTL_OPAQUE_OFFSET 0x67de50ULL
-#define EAP_DUMP_CHUNK 0x10000U
-#define EAP_KERNEL_SIZE 0x1000000U
-#define EAP_DATA_SIZE 0x2000000U
 
 
 static char g_arm_report[512];
@@ -213,119 +197,6 @@ static int checked_q(uint64_t va, uint64_t value)
   return writeq(va, value) || readq(va, &actual) || actual != value ? -1 : 0;
 }
 
-static int patch_eap_handler(uint8_t *handler, size_t handler_size,
-                             uint64_t handler_address)
-{
-  static const struct {
-    uint32_t marker;
-    uint64_t target;
-  } patches[] = {
-    {0x11111111U, EAP_MALLOC_OFFSET},
-    {0x22222222U, EAP_VSC_READ_OFFSET},
-    {0x33333333U, EAP_SYSCTL_OPAQUE_OFFSET},
-    {0x44444444U, EAP_FREE_OFFSET},
-    {0x55555555U, EAP_MALLOC_TYPE_OFFSET},
-    {0x66666666U, EAP_MALLOC_TYPE_OFFSET},
-  };
-
-  for (size_t patch = 0; patch < sizeof(patches) / sizeof(patches[0]);
-       ++patch) {
-    unsigned matches = 0;
-    for (size_t offset = 0; offset + sizeof(uint32_t) <= handler_size;
-         ++offset) {
-      uint32_t value;
-      int64_t displacement;
-      int32_t relative;
-
-      memcpy(&value, handler + offset, sizeof(value));
-      if (value != patches[patch].marker)
-        continue;
-      displacement = (int64_t)ktext(patches[patch].target) -
-                     (int64_t)(handler_address + offset + sizeof(uint32_t));
-      relative = (int32_t)displacement;
-      if ((int64_t)relative != displacement)
-        return -1;
-      memcpy(handler + offset, &relative, sizeof(relative));
-      ++matches;
-    }
-    if (matches != 1)
-      return -1;
-  }
-  return 0;
-}
-
-static int dump_eap_region(const char *path, uint32_t address, uint32_t size)
-{
-  uint8_t *buffer = malloc(EAP_DUMP_CHUNK);
-  FILE *output = NULL;
-  int result = -1;
-
-  if (!buffer || (size % EAP_DUMP_CHUNK) != 0)
-    goto out;
-  output = fopen(path, "wb");
-  if (!output)
-    goto out;
-  for (uint32_t offset = 0; offset < size; offset += EAP_DUMP_CHUNK) {
-    size_t output_size = EAP_DUMP_CHUNK;
-    uint64_t source = (uint64_t)address + offset;
-
-    if (checked_q(ktext(EAP_LAYOUT_ARG2_OFFSET), source) ||
-        sysctlbyname("hw.fcram.eap_layout", buffer, &output_size, NULL, 0) ||
-        output_size != EAP_DUMP_CHUNK ||
-        fwrite(buffer, 1, EAP_DUMP_CHUNK, output) != EAP_DUMP_CHUNK)
-      goto out;
-  }
-  if (fflush(output) || fsync(fileno(output)))
-    goto out;
-  result = 0;
-out:
-  if (output)
-    fclose(output);
-  free(buffer);
-  return result;
-}
-
-static int dump_eap_fcram(void)
-{
-  uint32_t layout[4];
-  size_t layout_size = sizeof(layout);
-  uint8_t original[EAP_LAYOUT_HANDLER_SIZE];
-  uint8_t replacement[EAP_LAYOUT_HANDLER_SIZE] = {0};
-  uint64_t original_arg2;
-  uint64_t handler_address = ktext(EAP_LAYOUT_HANDLER_OFFSET);
-  size_t replacement_size =
-      (size_t)(eap_dump_handler_end - eap_dump_handler_start);
-  int kernel_result = -1, data_result = -1, restore_result;
-
-  if (sysctlbyname("hw.fcram.eap_layout", layout, &layout_size, NULL, 0) ||
-      layout_size != sizeof(layout) ||
-      layout[1] != EAP_KERNEL_SIZE || layout[3] != EAP_DATA_SIZE ||
-      (layout[0] & 0x1ffU) || (layout[2] & 0x1ffU) ||
-      replacement_size > sizeof(replacement) ||
-      readk(handler_address, original, sizeof(original)) ||
-      readq(ktext(EAP_LAYOUT_ARG2_OFFSET), &original_arg2))
-    return -1;
-  memcpy(replacement, eap_dump_handler_start, replacement_size);
-  if (patch_eap_handler(replacement, replacement_size, handler_address))
-    return -1;
-  if (checked_write(handler_address, replacement, replacement_size)) {
-    (void)checked_write(handler_address, original, sizeof(original));
-    return -1;
-  }
-
-  kernel_result =
-      dump_eap_region("/data/eap_kernel_fcram.bin", layout[0], layout[1]);
-  data_result =
-      dump_eap_region("/data/eap_data_fcram.bin", layout[2], layout[3]);
-
-  restore_result = checked_write(handler_address, original, sizeof(original));
-  restore_result |= checked_q(ktext(EAP_LAYOUT_ARG2_OFFSET), original_arg2);
-  snprintf(g_resume_report, sizeof(g_resume_report),
-           "eapdump=%d/%d restore=%d layout=%08x+%08x,%08x+%08x",
-           kernel_result, data_result, restore_result,
-           layout[0], layout[1], layout[2], layout[3]);
-  return kernel_result || data_result || restore_result ? -1 : 0;
-}
 
 
 
@@ -545,11 +416,8 @@ int hv1060_run(void)
       return -4;
     for (;;) {
       r = check_results(cave, tss, saved, gate[0], gate[1]);
-      if (r) {
-        if (r == 1)
-          (void)dump_eap_fcram();
+      if (r)
         return r == 1 ? 0 : r;
-      }
       sceKernelSleep(1);
     }
   }
@@ -663,9 +531,7 @@ int hv1060_run(void)
     r = check_results(cave, tss, saved, gate[0], gate[1]);
     if (r) {
       if (r == 1)
-        (void)dump_eap_fcram();
-      printf("10.60 EAP FCRAM dump: %s\n",
-             g_resume_report[0] ? g_resume_report : "eapdump=not-run");
+        snprintf(g_resume_report, sizeof(g_resume_report), "resume=ok");
       return r == 1 ? 0 : r;
     }
     sceKernelSleep(1);
