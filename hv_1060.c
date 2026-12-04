@@ -1,11 +1,14 @@
 // 10.60 GameOS-return carrier. Layout and 16-CPU IST fallbacks follow
 // ps5-linux-loader/source/hv_defeat_1160.c (GPL-3.0); no Linux takeover hooks.
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <stdint.h>
 #include <pthread.h>
 #include <unistd.h>
 #include <dlfcn.h>
+#include <sys/sysctl.h>
+#include <sys/user.h>
 #include <ps5/kernel.h>
 #include "kdlsym.h"
 #include "khook.h"
@@ -14,25 +17,18 @@
 extern unsigned char break_hv[];
 extern unsigned int break_hv_len;
 extern int send_1060_result(const char *result);
-typedef void *SceKernelEventFlag;
-int sceKernelClearEventFlag(SceKernelEventFlag event, uint64_t mask);
-int sceKernelSetEventFlag(SceKernelEventFlag event, uint64_t bits);
 int sceSystemStateMgrEnterStandby(void);
 int sceSystemStateMgrStartVshAutoUpdateTimer(void);
 int sceSystemStateMgrVshAutoUpdate(void);
 int sceSystemStateMgrWaitVshAutoUpdateVerifyDone(void);
-int sceSystemStateMgrWakeUp(unsigned int trigger);
 int sceRegMgrGetBin(long key, void *value, int size);
 int sceRegMgrSetBin(long key, const void *value, int size);
 
 #define SYSTEM_UPDATE_NEXT_CHECK 0x02800700L
 #define SCE_RTC_TICKS_PER_SECOND 1000000ULL
 #define AUTO_WAKE_DELAY_SECONDS 60ULL
-#define SYSTEM_WAKE_TRIGGER_MISC 1U
-#define SYSTEM_SERVICE_STATE_EVENT_OFFSET 0x44288ULL
-#define SYSTEM_SERVICE_REQUEST_EVENT_OFFSET 0x44290ULL
-#define SYSTEM_STATE_REASON_CLEAR_MASK 0xffff0000ffffffffULL
-#define SYSTEM_WAKE_REQUEST_EVENT 0x800ULL
+#define MINI_SYSCORE_REPEAT_CHECK_VA 0x401915ULL
+#define MINI_SYSCORE_REPEAT_BRANCH_OFFSET 12U
 
 #define NCPU 16
 #define AP_PA 0x3ffff000ULL
@@ -171,47 +167,104 @@ fail:
   return rc;
 }
 
-static int queue_pre_suspend_wake(void)
+
+static int readq(uint64_t va, uint64_t *out);
+
+static int process_va_to_pa(uint64_t proc, uint64_t va, uint64_t *pa)
 {
-  Dl_info info;
-  uintptr_t base;
-  SceKernelEventFlag state_event, request_event;
-  int clear_rc, reason_rc, request_rc;
+  uint64_t vmspace, pmap, pde, pte;
 
-  memset(&info, 0, sizeof(info));
-  if (!dladdr((const void *)sceSystemStateMgrWakeUp, &info) ||
-      !info.dli_fbase) {
-    printf("10.60 auto-wake: dladdr(SystemStateMgrWakeUp) failed\n");
+  if (!proc || readq(proc + KERNEL_OFFSET_PROC_P_VMSPACE, &vmspace) ||
+      !vmspace || readq(vmspace + KERNEL_OFFSET_VMSPACE_VM_PMAP, &pmap) ||
+      !pmap || find_pde(pmap, va, &pde) == UINT64_MAX ||
+      !PDE_FIELD(pde, PRESENT))
     return -1;
+
+  if (PDE_FIELD(pde, PS)) {
+    *pa = (pde & 0x000fffffffe00000ULL) | (va & 0x1fffff);
+    return 0;
+  }
+  if (find_pte(pmap, va, &pte) == UINT64_MAX ||
+      !PDE_FIELD(pte, PRESENT))
+    return -1;
+
+  *pa = PDE_ADDR(pte) | (va & 0xfff);
+  return 0;
+}
+
+static int patch_mini_syscore_repeat_suspend(uint64_t *patch_pa)
+{
+  static const uint8_t signature[] = {
+      0xbf, 0x3e, 0x00, 0x00, 0x00, 0xe8, 0xa1,
+      0x59, 0x02, 0x00, 0x85, 0xc0, 0x74, 0x11,
+  };
+  int mib[] = { CTL_KERN, KERN_PROC, KERN_PROC_ALL, 0 };
+  uint8_t *processes = NULL;
+  size_t size = 0, remaining;
+  int rc = -1;
+
+  *patch_pa = 0;
+  if (sysctl(mib, 4, NULL, &size, NULL, 0) != 0 || size == 0)
+    return -1;
+  size += size / 8 + 8 * sizeof(struct kinfo_proc);
+  processes = malloc(size);
+  if (!processes)
+    return -1;
+  if (sysctl(mib, 4, processes, &size, NULL, 0) != 0)
+    goto out;
+
+  remaining = size;
+  for (uint8_t *entry = processes; remaining >= sizeof(int);) {
+    struct kinfo_proc *info = (struct kinfo_proc *)entry;
+    uint64_t pa;
+    uint8_t actual[sizeof(signature)];
+    size_t entry_size = info->ki_structsize;
+
+    if (entry_size < sizeof(*info) || entry_size > remaining)
+      break;
+    if (process_va_to_pa(kernel_get_proc(info->ki_pid),
+                         MINI_SYSCORE_REPEAT_CHECK_VA, &pa) == 0 &&
+        kernel_copyout(kdldmap(pa), actual, sizeof(actual)) == 0 &&
+        memcmp(actual, signature, sizeof(signature)) == 0) {
+      uint8_t branch = 0xeb;
+      uint8_t verify = 0;
+
+      pa += MINI_SYSCORE_REPEAT_BRANCH_OFFSET;
+      if (kernel_copyin(&branch, kdldmap(pa), sizeof(branch)) == 0 &&
+          kernel_copyout(kdldmap(pa), &verify, sizeof(verify)) == 0 &&
+          verify == branch) {
+        *patch_pa = pa;
+        printf("10.60 auto-wake: patched mini-syscore pid=%d branch=%lx\n",
+               info->ki_pid, pa);
+        rc = 0;
+      }
+      break;
+    }
+    entry += entry_size;
+    remaining -= entry_size;
   }
 
-  base = (uintptr_t)info.dli_fbase;
-  state_event = *(SceKernelEventFlag *)
-      (base + SYSTEM_SERVICE_STATE_EVENT_OFFSET);
-  request_event = *(SceKernelEventFlag *)
-      (base + SYSTEM_SERVICE_REQUEST_EVENT_OFFSET);
-  if (!state_event || !request_event) {
-    printf("10.60 auto-wake: SystemService event flags are unavailable\n");
-    return -1;
-  }
+out:
+  free(processes);
+  return rc;
+}
 
-  /*
-   * The exported WakeUp() refuses to post unless its cached state is already
-   * MAIN_ON_STANDBY. EnterStandby() has posted request 0x400 at this point.
-   * Queue the same reason and request bits WakeUp(MISC) would post, without
-   * changing the cached state, to test whether SysCore defers request 0x800
-   * across the final suspend handoff.
-   */
-  clear_rc = sceKernelClearEventFlag(state_event,
-                                     SYSTEM_STATE_REASON_CLEAR_MASK);
-  reason_rc = clear_rc ? clear_rc :
-      sceKernelSetEventFlag(state_event,
-                            (uint64_t)SYSTEM_WAKE_TRIGGER_MISC << 32);
-  request_rc = reason_rc ? reason_rc :
-      sceKernelSetEventFlag(request_event, SYSTEM_WAKE_REQUEST_EVENT);
-  printf("10.60 auto-wake: prequeue clear=0x%x reason=0x%x request=0x%x\n",
-         clear_rc, reason_rc, request_rc);
-  return request_rc;
+static int restore_mini_syscore_repeat_suspend(uint64_t patch_pa)
+{
+  uint8_t current = 0, branch = 0x74, verify = 0;
+  uint64_t va;
+
+  if (!patch_pa)
+    return -1;
+  va = kdldmap(patch_pa);
+  if (!va || kernel_copyout(va, &current, sizeof(current)) != 0 ||
+      current != 0xeb ||
+      kernel_copyin(&branch, va, sizeof(branch)) != 0 ||
+      kernel_copyout(va, &verify, sizeof(verify)) != 0 ||
+      verify != branch)
+    return -1;
+  printf("10.60 auto-wake: restored mini-syscore repeat branch\n");
+  return 0;
 }
 
 
@@ -424,10 +477,11 @@ int hv1060_run(void)
   kh_chain_t chain;
   uint8_t chain_buf[0x800], source[0x800] = {0};
   uint64_t armed_gate, armed_ist, expected_gate, pivot;
-  uint64_t wake_tick = 0, saved_next_check = 0;
+  uint64_t wake_tick = 0, saved_next_check = 0, mini_patch_pa = 0;
   char arm_report[256];
-  int autowake_rc = -1, timer_rc = -1, wait_rc = -1, update_rc = -1;
-  int prequeue_rc = -1, db_ist, r, rollback_error;
+  int autowake_rc = -1, mini_patch_rc = -1;
+  int timer_rc = -1, wait_rc = -1, update_rc = -1;
+  int db_ist, r, rollback_error;
 
   if (kernel_get_fw_version() != 0x10600006 ||
       sceKernelGetMainSocId() != 0x840f80 ||
@@ -552,41 +606,50 @@ int hv1060_run(void)
     }
     return -16;
   }
-  autowake_rc = arm_vsh_auto_update_wake(AUTO_WAKE_DELAY_SECONDS,
-                                          &wake_tick, &saved_next_check,
-                                          &timer_rc, &wait_rc, &update_rc);
+  mini_patch_rc = patch_mini_syscore_repeat_suspend(&mini_patch_pa);
+  if (mini_patch_rc == 0)
+    autowake_rc = arm_vsh_auto_update_wake(AUTO_WAKE_DELAY_SECONDS,
+                                            &wake_tick, &saved_next_check,
+                                            &timer_rc, &wait_rc, &update_rc);
+  if (mini_patch_rc == 0 && autowake_rc != 0) {
+    restore_mini_syscore_repeat_suspend(mini_patch_pa);
+    mini_patch_pa = 0;
+  }
   snprintf(arm_report, sizeof(arm_report),
-           "BYEPERVISOR_1060_ARMED gate=%016lx ist6=%016lx state=%016lx autowake=%d timer=%x wait=%x update=%x tick=%016lx\n",
-           armed_gate, armed_ist, state, autowake_rc == 0, timer_rc, wait_rc,
-           update_rc, wake_tick);
+           "BYEPERVISOR_1060_ARMED gate=%016lx ist6=%016lx state=%016lx autowake=%d mini=%x timer=%x wait=%x update=%x tick=%016lx\n",
+           armed_gate, armed_ist, state,
+           mini_patch_rc == 0 && autowake_rc == 0, mini_patch_rc, timer_rc,
+           wait_rc, update_rc, wake_tick);
   printf("%s", arm_report);
   send_arm_report_async(arm_report);
-  if (autowake_rc == 0)
+  if (mini_patch_rc == 0 && autowake_rc == 0)
     notifyf("Byepervisor 10.60 armed; automatic wake in %lus; rest in 3 seconds",
             (unsigned long)AUTO_WAKE_DELAY_SECONDS);
   else
-    notifyf("10.60 automatic wake setup failed (0x%x); manual wake required",
-            autowake_rc);
+    notifyf("10.60 automatic wake setup failed (mini=0x%x timer=0x%x); manual wake required",
+            mini_patch_rc, autowake_rc);
 
   sleep(3);
   r = sceSystemStateMgrEnterStandby();
   if (r != 0) {
     if (autowake_rc == 0)
       restore_vsh_auto_update_next_check(saved_next_check);
+    if (mini_patch_pa)
+      restore_mini_syscore_repeat_suspend(mini_patch_pa);
     notifyf("10.60 automatic rest request failed (0x%x); rolling back hook", r);
     goto rollback;
   }
-  prequeue_rc = queue_pre_suspend_wake();
-  notifyf("10.60 pre-suspend wake request queued: 0x%x", prequeue_rc);
 
   for (;;) {
     r = check_results(cave, tss, saved, gate[0], gate[1]);
     if (r) {
-      if (autowake_rc == 0) {
-        int restore_rc =
-            restore_vsh_auto_update_next_check(saved_next_check);
-        notifyf("10.60 auto-wake resume: prequeue=0x%x restore=0x%x",
-                prequeue_rc, restore_rc);
+      if (mini_patch_pa) {
+        int mini_restore_rc =
+            restore_mini_syscore_repeat_suspend(mini_patch_pa);
+        int timer_restore_rc = autowake_rc == 0 ?
+            restore_vsh_auto_update_next_check(saved_next_check) : 0;
+        notifyf("10.60 auto-wake resume: mini=0x%x timer=0x%x",
+                mini_restore_rc, timer_restore_rc);
       }
       return r == 1 ? 0 : r;
     }

@@ -42,24 +42,22 @@ automatically three seconds after arming the hook. The arm report is sent
 from a detached helper so the 30-second TCP listener no longer blocks the
 rest transition.
 
-The 10.60 carrier now tests a pre-suspend queued-wake path. It sets
-`SYSTEM_UPDATE_next_check` to 60 seconds in the future and posts the VSH
-auto-update timer and update transitions before requesting standby. Hardware
-testing showed that this deadline wakes the low-power update path, but that
-path immediately returns to standby.
+The 10.60 carrier sets `SYSTEM_UPDATE_next_check` to 60 seconds in the
+future and starts the VSH auto-update timer before requesting standby.
+Hardware testing confirmed that this deadline wakes the low-power path, but
+mini-syscore normally sees DIP switch 62 set and immediately repeats suspend.
 
-The local 10.60 `sceSystemStateMgrEnterStandby()` posts request event `0x400`
-and returns before GameOS finishes suspending. Immediately after that call,
-the carrier queues the same reason and request bits that
-`sceSystemStateMgrWakeUp(MISC)` would use: reason `1` in bits 32–47 of the
-state event flag and request event `0x800`. This deliberately bypasses
-WakeUp's `MAIN_ON_STANDBY` guard without falsifying the cached state. The
-experiment determines whether SysCore preserves the queued wake request
-across the final suspend handoff and consumes it when the always-on update
-deadline fires. A `10.60 pre-suspend wake request queued: 0x0` notification
-confirms only that both event-flag writes succeeded; hardware behavior still
-requires validation. On resume, the carrier restores the original
-`SYSTEM_UPDATE_next_check` value.
+The carrier now patches that exact 10.60 mini-syscore decision for one sleep
+cycle. The dumped `/system/sys/mini-syscore.elf` checks DIP switch `0x3e` at
+`0x401915`; a nonzero result reaches `Repeat system suspend` and loops back to
+`sceKernelSuspendSystem`. Before standby, the carrier locates the live
+mini-syscore process by its full instruction signature and changes only the
+conditional branch at `0x401921` from `JZ` to `JMP`. This lets the already
+programmed low-power timer wake proceed into a full GameOS resume. The carrier
+validates the original bytes before writing, verifies the write, and restores
+both the branch and the original update deadline after resume. If the process,
+mapping, or signature does not match, it refuses the patch and reports that
+manual wake is required.
 
 The payload must survive rest mode or be relaunched for post-resume cleanup;
 Payload Manager persistence has not been verified. Do not use this on a
