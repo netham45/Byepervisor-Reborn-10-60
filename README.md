@@ -40,24 +40,25 @@ to TCP port 9633 immediately after launch for `BYEPERVISOR_1060_ARMED`
 and all 16 IST6 slots were restored. The payload requests rest mode
 automatically three seconds after arming the hook. The arm report is sent
 from a detached helper so the 30-second TCP listener no longer blocks the
-rest transition. Wake the console manually.
+rest transition. With automatic wake armed, the carrier promotes the
+low-power update wake to normal working mode.
 
-The attempted timed-wake path was removed after hardware testing showed that
-it schedules another rest transition instead of a wake. Setting
-`SYSTEM_UPDATE_next_check`, calling
-`sceSystemStateMgrStartVshAutoUpdateTimer()`, and posting
-`sceSystemStateMgrVshAutoUpdate()` caused VSH to display its 60-second rest
-countdown after the first manual wake. If the console was rested again, the
-deadline produced another rest/flicker roughly 60 seconds later.
+The 10.60 carrier now tests a two-stage automatic-wake path. It sets
+`SYSTEM_UPDATE_next_check` to 60 seconds in the future and posts the VSH
+auto-update timer and update transitions before requesting standby. Hardware
+testing showed that this deadline wakes the low-power update path, but that
+path immediately returns to standby unless SysCore receives a normal wake
+request.
 
-The local 10.60 `libSceSystemService.sprx` confirms those APIs post the
-`0x01000000` verification and `0x02000000` auto-update state transitions;
-neither programs a wake alarm. `sceSystemStateMgrWakeUp(reason)` only waits
-for state 500 and posts event `0x800`; it accepts no deadline. The reviewed
-10.60 kernel, SysCore, and mini-SysCore binaries expose no RTC-alarm setter
-that a suspended payload can use. Automatic timed wake therefore remains
-unsupported by this carrier; claiming success from the auto-update return
-codes was incorrect.
+After the AP resume carrier reports completion, the payload reads the
+SystemStateMgr state. State 500 is `MAIN_ON_STANDBY`; in that state it calls
+`sceSystemStateMgrWakeUp(MISC)`, which posts event `0x800` and requests the
+transition to normal working mode. It then restores the original
+`SYSTEM_UPDATE_next_check` value so the expired deadline cannot trigger
+another update wake. The arm report contains `autowake=1` only when all three
+pre-standby update transitions succeeded. This promotion path still requires
+hardware validation; collect the `10.60 auto-wake resume` notification and
+the `BYEPERVISOR_1060_ARM result` report.
 
 The payload must survive rest mode or be relaunched for post-resume cleanup;
 Payload Manager persistence has not been verified. Do not use this on a
