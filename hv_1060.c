@@ -17,6 +17,7 @@ extern int send_1060_result(const char *result);
 int sceSystemStateMgrEnterStandby(void);
 int sceSystemStateMgrStartVshAutoUpdateTimer(void);
 int sceSystemStateMgrWaitVshAutoUpdateVerifyDone(void);
+int sceSystemStateMgrVshAutoUpdate(void);
 int sceRegMgrGetBin(long key, void *value, int size);
 int sceRegMgrSetBin(long key, const void *value, int size);
 
@@ -79,18 +80,21 @@ static int arm_vsh_auto_update_wake(uint64_t delay_seconds,
                                     uint64_t *scheduled_tick,
                                     uint64_t *saved_tick,
                                     int *timer_result,
-                                    int *wait_result)
+                                    int *wait_result,
+                                    int *update_result)
 {
   typedef int (*rtc_get_current_tick_fn)(uint64_t *);
   void *rtc = NULL;
   rtc_get_current_tick_fn get_tick = NULL;
   uint64_t saved = 0, now = 0, wake = 0, verify = 0;
-  int rc = -1, arm_rc = -1, wait_rc = -1;
+  int rc = -1, arm_rc = -1, wait_rc = -1, update_rc = -1;
 
   if (timer_result)
     *timer_result = -1;
   if (wait_result)
     *wait_result = -1;
+  if (update_result)
+    *update_result = -1;
 
   rc = sceRegMgrGetBin(SYSTEM_UPDATE_NEXT_CHECK, &saved, sizeof(saved));
   if (rc != 0) {
@@ -156,11 +160,25 @@ static int arm_vsh_auto_update_wake(uint64_t delay_seconds,
   wait_rc = sceSystemStateMgrWaitVshAutoUpdateVerifyDone();
   if (wait_result)
     *wait_result = wait_rc;
-  printf("10.60 auto-wake: now=%016lx wake=%016lx timer=0x%x wait=0x%x (next_check retained)\n",
-         now, wake, arm_rc, wait_rc);
   if (wait_rc != 0) {
+    printf("10.60 auto-wake: verification failed timer=0x%x wait=0x%x\n",
+           arm_rc, wait_rc);
     restore_vsh_auto_update_next_check(saved);
     return wait_rc;
+  }
+
+  /*
+   * Verification only acknowledges the 0x01000000 request. Post the
+   * adjacent 0x02000000 VSH auto-update transition before standby.
+   */
+  update_rc = sceSystemStateMgrVshAutoUpdate();
+  if (update_result)
+    *update_result = update_rc;
+  printf("10.60 auto-wake: now=%016lx wake=%016lx timer=0x%x wait=0x%x update=0x%x (next_check retained)\n",
+         now, wake, arm_rc, wait_rc, update_rc);
+  if (update_rc != 0) {
+    restore_vsh_auto_update_next_check(saved);
+    return update_rc;
   }
 
   if (scheduled_tick)
@@ -512,23 +530,25 @@ int hv1060_run(void)
     uint64_t pre_standby_next_check = 0;
     int timer_rc = -1;
     int wait_rc = -1;
+    int update_rc = -1;
     int autowake_rc = arm_vsh_auto_update_wake(AUTO_WAKE_DELAY_SECONDS,
                                                 &wake_tick,
                                                 &saved_next_check,
                                                 &timer_rc,
-                                                &wait_rc);
+                                                &wait_rc,
+                                                &update_rc);
 
     snprintf(arm_report, sizeof(arm_report),
-             "BYEPERVISOR_1060_ARMED gate=%016lx ist6=%016lx state=%016lx autowake=%d timer_rc=%d wait_rc=%d wake_tick=%016lx saved_next_check=%016lx\n",
+             "BYEPERVISOR_1060_ARMED gate=%016lx ist6=%016lx state=%016lx autowake=%d timer_rc=%d wait_rc=%d update_rc=%d wake_tick=%016lx saved_next_check=%016lx\n",
              armed_gate, armed_ist, state, autowake_rc == 0, timer_rc, wait_rc,
-             wake_tick, saved_next_check);
+             update_rc, wake_tick, saved_next_check);
     printf("%s", arm_report);
     send_arm_report_async(arm_report);
     if (autowake_rc != 0) {
-      notifyf("10.60 wake timer setup failed (timer=0x%x wait=0x%x); manual wake may be required",
-              timer_rc, wait_rc);
+      notifyf("10.60 wake setup failed (timer=0x%x wait=0x%x update=0x%x); manual wake may be required",
+              timer_rc, wait_rc, update_rc);
     } else {
-      notifyf("Byepervisor 10.60 hook armed; SysCore verified wake timer +%lus; rest in 3 seconds",
+      notifyf("Byepervisor 10.60 hook armed; VSH wake transition posted for +%lus; rest in 3 seconds",
               (unsigned long)AUTO_WAKE_DELAY_SECONDS);
     }
 

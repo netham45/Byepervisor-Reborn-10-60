@@ -38,25 +38,30 @@ to TCP port 9633 immediately after launch for `BYEPERVISOR_1060_ARMED`
 **before** entering rest mode. After waking, collect
 `BYEPERVISOR_1060_ARM result=0`; zero means the AP verified 16/16 VMCBs
 and all 16 IST6 slots were restored. The payload now requests rest mode
-automatically three seconds after SysCore confirms the auto-update timer
-request. The arm report is sent from a detached helper so the 30-second TCP
-listener no longer blocks the rest transition.
+automatically three seconds after posting the verified VSH auto-update
+transition. The arm report is sent from a detached helper so the 30-second
+TCP listener no longer blocks the rest transition.
 
-The 10.60 carrier now tests a pre-S3 timed-wake path instead of trying
-to execute wake code after the CPU has already entered standby. Before
+The 10.60 carrier tests a pre-S3 timed-wake path instead of trying to
+execute wake code after the CPU has already entered standby. Before
 requesting rest, it reads and saves the 8-byte
 `SYSTEM_UPDATE_next_check` registry value (`0x02800700`), temporarily
 sets it to `sceRtcGetCurrentTick() + 60 seconds`, and calls
-`sceSystemStateMgrStartVshAutoUpdateTimer()`. That API only posts a SysCore
-event, so the carrier waits for
-`sceSystemStateMgrWaitVshAutoUpdateVerifyDone()` before entering standby.
-It retains the scheduled registry value across standby and restores the
-original value after resume. The arm report includes
-`autowake=1 timer_rc=0 wait_rc=0 wake_tick=...` when the request was posted,
-SysCore signaled completion, and the registry value remained scheduled.
-This is still a hardware-validation path: the completion signal does not
-prove that SysCore transferred the deadline into the always-on EAP/SYSPM
-wake scheduler. If it does not wake, wake manually and the normal resume
+`sceSystemStateMgrStartVshAutoUpdateTimer()`. That API clears the
+verification-complete flag and posts event `0x01000000`; the carrier waits
+for `sceSystemStateMgrWaitVshAutoUpdateVerifyDone()`, then calls
+`sceSystemStateMgrVshAutoUpdate()` to post the adjacent `0x02000000`
+transition before entering standby. It retains the scheduled registry value
+across standby and restores the original value after resume. The arm report
+includes `autowake=1 timer_rc=0 wait_rc=0 update_rc=0 wake_tick=...` when
+all three state-manager transitions succeeded and the registry value remained
+scheduled.
+
+This remains a hardware-validation path. The reviewed 10.60 kernel, SysCore,
+and mini-SysCore binaries expose no RTC-alarm ioctl and do not consume
+`SYSTEM_UPDATE_next_check`; a successful transition still does not prove that
+the VSH handler transferred the deadline into the always-on EAP/SYSPM wake
+scheduler. If it does not wake, wake manually and the normal resume
 verification path continues.
 
 The payload must survive rest mode or be relaunched for post-resume cleanup;
